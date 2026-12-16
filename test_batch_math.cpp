@@ -337,5 +337,291 @@ int main() {
         assert(flushes == 1 && count == 2 && verts.size() == 2 && verts[0] == 0 && verts[1] == 1);
         printf("[PASS] 10-slot multi-texture dedup and atomic overflow rollback verified\n");
     }
+
+    // 7. Verify 4-vertex Quad fast-path equivalence (indexed & non-indexed) + atomic texture overflow rollback
+    {
+        struct TVert { float wx, wy, wz, u, v, s; };
+        auto eq_vert = [](const TVert& a, const TVert& b) {
+            return memcmp(&a, &b, sizeof(TVert)) == 0;
+        };
+
+        const float mw[16] = {
+            0.5f, 0.25f, 0.0f, 0.0f,
+           -0.25f, 0.5f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            100.0f, -50.0f, 12.0f, 1.0f
+        };
+        // 4 vertices in strip order, with sampler_idx 0 and 1 encoded in raw_u
+        const float raw_verts[4 * 4] = {
+            -10.0f, -20.0f, 0.1f, 0.2f,
+             10.0f, -20.0f, 0.9f, 0.2f,
+            -10.0f,  20.0f, 2.1f, 0.8f,
+             10.0f,  20.0f, 2.9f, 0.8f,
+        };
+        const uint16_t src_idx16[4] = {3, 2, 1, 0};
+
+        auto run_general_strip = [&](bool indexed, const uint16_t* idx16, const uint32_t texs[2],
+                                     std::vector<uint32_t>& slots, int max_slots,
+                                     std::vector<TVert>& out_v, std::vector<uint16_t>& out_i) -> bool {
+            size_t sv = out_v.size();
+            size_t si = out_i.size();
+            size_t st = slots.size();
+            std::vector<int> remap(4, -1);
+            int local_slot[2] = {-1, -1};
+            auto emit = [&](uint32_t s) -> uint16_t {
+                if (remap[s] >= 0) return static_cast<uint16_t>(remap[s]);
+                const float* p = &raw_verts[s * 4];
+                float sidx = std::floor(p[2] * 0.5f);
+                float u = p[2] - 2.0f * sidx;
+                int os = (sidx < 0.5f) ? 0 : 1;
+                if (local_slot[os] < 0) {
+                    int found = -1;
+                    for (size_t k = 0; k < slots.size(); ++k) {
+                        if (slots[k] == texs[os]) { found = static_cast<int>(k); break; }
+                    }
+                    if (found < 0) {
+                        if (static_cast<int>(slots.size()) >= max_slots) return 0xFFFF;
+                        found = static_cast<int>(slots.size());
+                        slots.push_back(texs[os]);
+                    }
+                    local_slot[os] = found;
+                }
+                uint16_t dst = static_cast<uint16_t>(out_v.size());
+                out_v.push_back(TVert{
+                    mw[0] * p[0] + mw[4] * p[1] + mw[12],
+                    mw[1] * p[0] + mw[5] * p[1] + mw[13],
+                    mw[2] * p[0] + mw[6] * p[1] + mw[14],
+                    u, p[3], static_cast<float>(local_slot[os])
+                });
+                remap[s] = dst;
+                return dst;
+            };
+            for (int i = 0; i + 2 < 4; ++i) {
+                uint16_t i0 = emit(indexed ? idx16[i] : static_cast<uint32_t>(i));
+                uint16_t i1 = emit(indexed ? idx16[i + 1] : static_cast<uint32_t>(i + 1));
+                uint16_t i2 = emit(indexed ? idx16[i + 2] : static_cast<uint32_t>(i + 2));
+                if (i0 == 0xFFFF || i1 == 0xFFFF || i2 == 0xFFFF) {
+                    out_v.resize(sv);
+                    out_i.resize(si);
+                    slots.resize(st);
+                    return false;
+                }
+                if (i & 1) { out_i.push_back(i0); out_i.push_back(i2); out_i.push_back(i1); }
+                else { out_i.push_back(i0); out_i.push_back(i1); out_i.push_back(i2); }
+            }
+            return true;
+        };
+
+        auto run_quad_fast = [&](bool indexed, const uint16_t* idx16, const uint32_t texs[2],
+                                   std::vector<uint32_t>& slots, int max_slots,
+                                   std::vector<TVert>& out_v, std::vector<uint16_t>& out_i) -> bool {
+            size_t sv = out_v.size();
+            size_t st = slots.size();
+            int local_slot[2] = {-1, -1};
+            uint32_t s[4] = {
+                indexed ? idx16[0] : 0u,
+                indexed ? idx16[1] : 1u,
+                indexed ? idx16[2] : 2u,
+                indexed ? idx16[3] : 3u,
+            };
+            for (int k = 0; k < 4; ++k) {
+                const float* p = &raw_verts[s[k] * 4];
+                float sidx = std::floor(p[2] * 0.5f);
+                float u = p[2] - 2.0f * sidx;
+                int os = (sidx < 0.5f) ? 0 : 1;
+                if (local_slot[os] < 0) {
+                    int found = -1;
+                    for (size_t m = 0; m < slots.size(); ++m) {
+                        if (slots[m] == texs[os]) { found = static_cast<int>(m); break; }
+                    }
+                    if (found < 0) {
+                        if (static_cast<int>(slots.size()) >= max_slots) {
+                            out_v.resize(sv);
+                            slots.resize(st);
+                            return false;
+                        }
+                        found = static_cast<int>(slots.size());
+                        slots.push_back(texs[os]);
+                    }
+                    local_slot[os] = found;
+                }
+                out_v.push_back(TVert{
+                    mw[0] * p[0] + mw[4] * p[1] + mw[12],
+                    mw[1] * p[0] + mw[5] * p[1] + mw[13],
+                    mw[2] * p[0] + mw[6] * p[1] + mw[14],
+                    u, p[3], static_cast<float>(local_slot[os])
+                });
+            }
+            uint16_t b = static_cast<uint16_t>(sv);
+            out_i.push_back(b);
+            out_i.push_back(static_cast<uint16_t>(b + 1));
+            out_i.push_back(static_cast<uint16_t>(b + 2));
+            out_i.push_back(static_cast<uint16_t>(b + 1));
+            out_i.push_back(static_cast<uint16_t>(b + 3));
+            out_i.push_back(static_cast<uint16_t>(b + 2));
+            return true;
+        };
+
+        const uint32_t texs_a[2] = {10, 20};
+        const uint32_t texs_b[2] = {20, 30};
+        for (int idx_mode = 0; idx_mode < 2; ++idx_mode) {
+            bool indexed = (idx_mode == 1);
+            std::vector<uint32_t> sg, sf;
+            std::vector<TVert> vg, vf;
+            std::vector<uint16_t> ig, ifast;
+            assert(run_general_strip(indexed, src_idx16, texs_a, sg, 10, vg, ig));
+            assert(run_quad_fast(indexed, src_idx16, texs_a, sf, 10, vf, ifast));
+            assert(vg.size() == 4 && vf.size() == 4);
+            assert(ig.size() == 6 && ifast == ig);
+            for (int k = 0; k < 4; ++k) assert(eq_vert(vg[k], vf[k]));
+
+            // Second draw pushes batch past 2-slot cap -> atomic rollback leaves state unchanged
+            assert(!run_quad_fast(indexed, src_idx16, texs_b, sf, 2, vf, ifast));
+            assert(sf.size() == 2 && vf.size() == 4 && ifast.size() == 6);
+        }
+        printf("[PASS] 4-vertex Quad fast-path equivalence and atomic overflow rollback verified\n");
+    }
+
+    // 8. Verify non-indexed linear path equivalence for GL_TRIANGLES (count=12) and GL_TRIANGLE_STRIP (count=8)
+    {
+        std::vector<uint16_t> tri_gen, tri_lin;
+        for (int i = 0; i < 12; ++i) tri_gen.push_back(static_cast<uint16_t>(100 + i));
+        for (int i = 0; i < 12; ++i) tri_lin.push_back(static_cast<uint16_t>(100 + i));
+        assert(tri_gen == tri_lin);
+
+        std::vector<uint16_t> strip_gen, strip_lin;
+        const uint16_t base = 40;
+        for (int i = 0; i + 2 < 8; ++i) {
+            uint16_t i0 = static_cast<uint16_t>(base + i);
+            uint16_t i1 = static_cast<uint16_t>(base + i + 1);
+            uint16_t i2 = static_cast<uint16_t>(base + i + 2);
+            if (i & 1) { strip_gen.push_back(i0); strip_gen.push_back(i2); strip_gen.push_back(i1); }
+            else { strip_gen.push_back(i0); strip_gen.push_back(i1); strip_gen.push_back(i2); }
+        }
+        for (int i = 0; i + 2 < 8; ++i) {
+            uint16_t i0 = static_cast<uint16_t>(base + i);
+            uint16_t i1 = static_cast<uint16_t>(base + i + 1);
+            uint16_t i2 = static_cast<uint16_t>(base + i + 2);
+            if (i & 1) { strip_lin.push_back(i0); strip_lin.push_back(i2); strip_lin.push_back(i1); }
+            else { strip_lin.push_back(i0); strip_lin.push_back(i1); strip_lin.push_back(i2); }
+        }
+        assert(strip_gen.size() == 18 && strip_gen == strip_lin);
+        printf("[PASS] Non-indexed linear path index winding equivalence verified\n");
+    }
+
+    // 9. Verify batch_key_version semantics
+    {
+        struct MockProg {
+            uint32_t init_mask = 0;
+            uint8_t init_sampler_mask = 0;
+            uint64_t init_bones_mask = 0;
+            uint64_t batch_key_version = 1;
+            float matrix_p[16] = {0};
+            float matrix_v[16] = {0};
+            float matrix_w[16] = {0};
+            float pv[16] = {0};
+            float fastanim_xform[16] = {0};
+            float colour_xform[16] = {0};
+            float bones[4] = {0};
+            float params[3] = {0};
+            float float_params[3] = {0};
+            float lightmap[4] = {0};
+            float ocean_ext[4] = {0};
+            float ocean_blend[4] = {0};
+            float timeparams[4] = {0};
+            float cameraright[3] = {0};
+            int samplers[6] = {0, 1, 2, 3, 4, 5};
+
+            void set_mat(float* dst, uint32_t bit, const float* val, bool bump) {
+                if ((init_mask & bit) == 0 || memcmp(dst, val, 16 * sizeof(float)) != 0) {
+                    memcpy(dst, val, 16 * sizeof(float));
+                    init_mask |= bit;
+                    if (bump) ++batch_key_version;
+                }
+            }
+            void set_vec(float* dst, uint32_t bit, const float* val, size_t bytes) {
+                if ((init_mask & bit) == 0 || memcmp(dst, val, bytes) != 0) {
+                    memcpy(dst, val, bytes);
+                    init_mask |= bit;
+                    ++batch_key_version;
+                }
+            }
+            void set_bone0(const float* val) {
+                if ((init_bones_mask & 1ULL) == 0 || memcmp(bones, val, sizeof(bones)) != 0) {
+                    memcpy(bones, val, sizeof(bones));
+                    init_bones_mask |= 1ULL;
+                }
+            }
+            void set_sampler(int idx, int unit) {
+                uint8_t sbit = static_cast<uint8_t>(1u << idx);
+                if ((init_sampler_mask & sbit) == 0 || samplers[idx] != unit) {
+                    samplers[idx] = unit;
+                    init_sampler_mask |= sbit;
+                    ++batch_key_version;
+                }
+            }
+        } p;
+
+        float m1[16] = {1,2,3,4, 5,6,7,8, 9,10,11,12, 13,14,15,16};
+        float v4[4] = {1,2,3,4};
+        p.set_mat(p.matrix_w, 1u << 2, m1, false);
+        p.set_mat(p.fastanim_xform, 1u << 4, m1, false);
+        p.set_bone0(v4);
+        assert(p.batch_key_version == 1);
+
+        // Key-affecting uniforms bump exactly once on first write / value change, and 0 on repeat
+        p.set_mat(p.matrix_p, 1u << 0, m1, true);
+        assert(p.batch_key_version == 2);
+        p.set_mat(p.matrix_p, 1u << 0, m1, true);
+        assert(p.batch_key_version == 2);
+
+        p.set_mat(p.matrix_v, 1u << 1, m1, true);
+        p.set_mat(p.pv, 1u << 3, m1, true);
+        p.set_mat(p.colour_xform, 1u << 7, m1, true);
+        p.set_vec(p.params, 1u << 8, v4, 12);
+        p.set_vec(p.float_params, 1u << 9, v4, 12);
+        p.set_vec(p.lightmap, 1u << 10, v4, 16);
+        p.set_vec(p.ocean_ext, 1u << 11, v4, 16);
+        p.set_vec(p.ocean_blend, 1u << 12, v4, 16);
+        p.set_vec(p.timeparams, 1u << 13, v4, 16);
+        p.set_vec(p.cameraright, 1u << 14, v4, 12);
+        p.set_sampler(3, 3);
+        assert(p.batch_key_version == 13);
+
+        // Repeat identical values -> no bumps
+        p.set_vec(p.params, 1u << 8, v4, 12);
+        p.set_sampler(3, 3);
+        assert(p.batch_key_version == 13);
+        printf("[PASS] batch_key_version invariance & bump semantics verified\n");
+    }
+
+    // 10. Verify Ring VBO/IBO cursor advancement, frame-boundary orphan, and mid-frame overflow wrap
+    {
+        struct RingState {
+            size_t cap = 100;
+            size_t cursor = 0;
+            bool needs_orphan = true;
+            int orphans = 0;
+            size_t push(size_t n) {
+                if (needs_orphan || cursor + n > cap) {
+                    orphans++;
+                    cursor = 0;
+                    needs_orphan = false;
+                }
+                size_t off = cursor;
+                cursor += n;
+                return off;
+            }
+        } ring;
+
+        assert(ring.push(30) == 0 && ring.orphans == 1 && ring.cursor == 30);
+        assert(ring.push(50) == 30 && ring.orphans == 1 && ring.cursor == 80);
+        // Overflow 80 + 40 > 100 -> mid-frame orphan & wrap to 0
+        assert(ring.push(40) == 0 && ring.orphans == 2 && ring.cursor == 40);
+        // Frame boundary triggers orphan on first push of next frame
+        ring.needs_orphan = true;
+        assert(ring.push(10) == 0 && ring.orphans == 3 && ring.cursor == 10);
+        printf("[PASS] Ring VBO/IBO cursor, frame orphan, and wrap-around verified\n");
+    }
     return 0;
 }

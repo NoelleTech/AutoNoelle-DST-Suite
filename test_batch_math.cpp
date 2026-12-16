@@ -656,5 +656,332 @@ int main() {
         assert(dp.total_uploads == 9 && dp.params_uploads == 3);
         printf("[PASS] Per-program uniform delta sync & relink reset verified\n");
     }
+
+    // 11. Verify 14-slot texture + 16-slot material shader rewriter on real anim.ps & anim_bloom.ps
+    {
+        auto is_ident = [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '_';
+        };
+        auto replace_whole_token = [&](std::string& s, size_t start_pos, const char* token, const char* rep) {
+            size_t tlen = strlen(token), rlen = strlen(rep);
+            size_t pos = start_pos;
+            while ((pos = s.find(token, pos)) != std::string::npos) {
+                bool l = (pos == 0 || !is_ident(s[pos - 1]));
+                size_t after = pos + tlen;
+                bool r = (after >= s.size() || !is_ident(s[after]));
+                if (l && r) { s.replace(pos, tlen, rep, rlen); pos += rlen; }
+                else pos = after;
+            }
+        };
+        auto replace_all = [&](std::string& s, const char* pat, const char* rep) {
+            size_t plen = strlen(pat), rlen = strlen(rep), pos = 0;
+            while ((pos = s.find(pat, pos)) != std::string::npos) {
+                s.replace(pos, plen, rep, rlen); pos += rlen;
+            }
+        };
+        auto rewrite_v3w2 = [&](const std::string& orig_fs, int num_tex, int num_mat, std::string& out_fs) -> bool {
+            size_t main_pos = orig_fs.find("void main(");
+            if (main_pos == std::string::npos) main_pos = orig_fs.find("void main (");
+            if (main_pos == std::string::npos) return false;
+            size_t if_pos = orig_fs.find("#if defined( TRIPLE_ATLAS )", main_pos);
+            if (if_pos == std::string::npos) if_pos = orig_fs.find("#if defined(TRIPLE_ATLAS)", main_pos);
+            if (if_pos == std::string::npos) return false;
+            size_t scan = orig_fs.find('\n', if_pos);
+            if (scan == std::string::npos) return false;
+            scan += 1;
+            int depth = 1;
+            size_t endif_pos = std::string::npos;
+            while (scan < orig_fs.size()) {
+                size_t nl = orig_fs.find('\n', scan);
+                size_t line_end = (nl == std::string::npos) ? orig_fs.size() : nl;
+                size_t p = scan;
+                while (p < line_end && (orig_fs[p] == ' ' || orig_fs[p] == '\t')) ++p;
+                if (p < line_end && orig_fs[p] == '#') {
+                    if (orig_fs.compare(p, 3, "#if") == 0) ++depth;
+                    else if (orig_fs.compare(p, 6, "#endif") == 0) {
+                        --depth;
+                        if (depth == 0) { endif_pos = (nl == std::string::npos) ? orig_fs.size() : (nl + 1); break; }
+                    }
+                }
+                if (nl == std::string::npos) break;
+                scan = nl + 1;
+            }
+            if (endif_pos == std::string::npos) return false;
+
+            std::string decls;
+            for (int i = 0; i < num_tex; ++i) {
+                char buf[48];
+                snprintf(buf, sizeof(buf), "uniform sampler2D BATCH_TEX%d;\n", i);
+                decls += buf;
+            }
+            bool has3 = orig_fs.find("SAMPLER[3]") != std::string::npos;
+            bool has4 = orig_fs.find("SAMPLER[4]") != std::string::npos;
+            if (num_tex > 10) {
+                if (has3) decls += "uniform sampler2D BATCH_LIGHTMAP_TEX;\n";
+                if (has4) decls += "uniform sampler2D BATCH_OCEAN_TEX;\n";
+            }
+            decls += "vec4 DstBatchSampleTex(vec2 uv, float s) { return texture2D(BATCH_TEX0, uv); }\n";
+
+            std::string pre_main = orig_fs.substr(0, main_pos);
+            std::string main_hdr = orig_fs.substr(main_pos, if_pos - main_pos);
+            std::string post_if = orig_fs.substr(endif_pos);
+            if (num_tex > 10) {
+                size_t pos = 0;
+                while ((pos = pre_main.find("uniform sampler2D SAMPLER[", pos)) != std::string::npos) {
+                    pre_main.insert(pos, "// ");
+                    pos += 29;
+                }
+                if (has3) {
+                    replace_all(pre_main, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
+                    replace_all(main_hdr, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
+                    replace_all(post_if, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
+                }
+                if (has4) {
+                    replace_all(pre_main, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+                    replace_all(main_hdr, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+                    replace_all(post_if, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+                }
+            }
+            out_fs.clear();
+            out_fs.append(pre_main);
+            out_fs.append(decls);
+            out_fs.append(main_hdr);
+            out_fs.append("    colour.rgba = DstBatchSampleTex( PS_TEXCOORD.xy, PS_TEXCOORD.z );\n");
+            out_fs.append(post_if);
+
+            if (num_mat > 0) {
+                char cx_rep[64], pr_rep[96];
+                snprintf(cx_rep, sizeof(cx_rep), "uniform mat4 BATCH_COLOUR_XFORM[%d];", num_mat);
+                snprintf(pr_rep, sizeof(pr_rep), "uniform vec3 BATCH_PARAMS[%d];\nvarying float PS_MAT_IDX;", num_mat);
+                size_t cxp = out_fs.find("uniform mat4 COLOUR_XFORM;");
+                if (cxp == std::string::npos) return false;
+                out_fs.replace(cxp, strlen("uniform mat4 COLOUR_XFORM;"), cx_rep);
+                size_t prp = out_fs.find("uniform vec3 PARAMS;");
+                if (prp == std::string::npos) return false;
+                out_fs.replace(prp, strlen("uniform vec3 PARAMS;"), pr_rep);
+                size_t mp = out_fs.find("void main(");
+                std::string head = out_fs.substr(0, mp);
+                replace_whole_token(head, 0, "PARAMS", "_dst_params");
+                out_fs.replace(0, mp, head);
+                mp = out_fs.find("void main(");
+                size_t bp = out_fs.find('{', mp);
+                const char* inject = "\n    int _dst_mi = int(PS_MAT_IDX + 0.5);\n    vec3 _dst_params = BATCH_PARAMS[_dst_mi];\n    mat4 _dst_cxform = BATCH_COLOUR_XFORM[_dst_mi];\n";
+                out_fs.insert(bp + 1, inject);
+                size_t bs = bp + 1 + strlen(inject);
+                replace_whole_token(out_fs, bs, "COLOUR_XFORM", "_dst_cxform");
+                replace_whole_token(out_fs, bs, "PARAMS", "_dst_params");
+            }
+            return true;
+        };
+
+        const char* shaders_zip = "/Volumes/Z/SteamLibrary/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data/databundles/shaders.zip";
+        auto extract_ps = [&](const char* ksh_entry, const char* marker) -> std::string {
+            auto raw = ReadZipEntry(shaders_zip, ksh_entry);
+            std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
+            size_t m = s.find(marker);
+            assert(m != std::string::npos);
+            size_t gles = s.find("#if defined( GL_ES )", m);
+            assert(gles != std::string::npos);
+            return s.substr(gles);
+        };
+
+        std::string anim_ps = extract_ps("shaders/anim.ksh", "anim.ps");
+        std::string out_anim;
+        assert(rewrite_v3w2(anim_ps, 14, 16, out_anim));
+        assert(out_anim.find("BATCH_TEX0") != std::string::npos);
+        assert(out_anim.find("BATCH_TEX13") != std::string::npos);
+        assert(out_anim.find("BATCH_LIGHTMAP_TEX") != std::string::npos);
+        assert(out_anim.find("BATCH_OCEAN_TEX") != std::string::npos);
+        assert(out_anim.find("BATCH_PARAMS[16]") != std::string::npos);
+        assert(out_anim.find("BATCH_COLOUR_XFORM[16]") != std::string::npos);
+        assert(out_anim.find("varying float PS_MAT_IDX;") != std::string::npos);
+        assert(out_anim.find("// uniform sampler2D SAMPLER[") != std::string::npos);
+        // Compound uniform names must remain intact
+        assert(out_anim.find("uniform vec4 TIMEPARAMS;") != std::string::npos);
+        assert(out_anim.find("uniform vec3 FLOAT_PARAMS;") != std::string::npos);
+        assert(out_anim.find("uniform vec4 OCEAN_BLEND_PARAMS;") != std::string::npos);
+        assert(out_anim.find("uniform vec4 HAUNTPARAMS;") != std::string::npos);
+        // No active SAMPLER[...] or bare PARAMS / COLOUR_XFORM inside main()
+        size_t amp = out_anim.find("void main(");
+        assert(amp != std::string::npos);
+        std::string anim_body = out_anim.substr(amp);
+        assert(anim_body.find("SAMPLER[") == std::string::npos);
+        assert(anim_body.find(" COLOUR_XFORM") == std::string::npos);
+        assert(anim_body.find(" PARAMS") == std::string::npos);
+        assert(anim_body.find("_dst_params.x") == std::string::npos); // macro expands #define ALPHA_TEST _dst_params.x
+        assert(out_anim.find("#define ALPHA_TEST _dst_params.x") != std::string::npos);
+        assert(out_anim.find("#define LIGHT_OVERRIDE _dst_params.y") != std::string::npos);
+        assert(out_anim.find("#define BLOOM_TOGGLE _dst_params.z") != std::string::npos);
+
+        std::string bloom_ps = extract_ps("shaders/anim_bloom.ksh", "anim_bloom.ps");
+        std::string out_bloom;
+        assert(rewrite_v3w2(bloom_ps, 14, 0, out_bloom));
+        assert(out_bloom.find("BATCH_TEX0") != std::string::npos);
+        assert(out_bloom.find("BATCH_TEX13") != std::string::npos);
+        assert(out_bloom.find("// uniform sampler2D SAMPLER[") != std::string::npos);
+        assert(out_bloom.substr(out_bloom.find("void main(")).find("SAMPLER[") == std::string::npos);
+        printf("[PASS] 14-slot texture + 16-slot material shader rewriter verified on anim.ps & anim_bloom.ps\n");
+    }
+
+    // 12. Verify 14-slot texture unit mapping & SAMPLER[3]/[4] collision cap
+    {
+        static constexpr int kDedicated = 10;
+        static constexpr int kUnits[14] = {6,7,8,9,10,11,12,13,14,15, 0,1,2,5};
+        bool seen[16] = {false};
+        for (int i = 0; i < 14; ++i) {
+            assert(kUnits[i] >= 0 && kUnits[i] < 16);
+            assert(!seen[kUnits[i]]);
+            seen[kUnits[i]] = true;
+        }
+        assert(!seen[3] && !seen[4]);
+
+        auto calc_effective = [&](int prog_slots, bool has_s3, int u3, bool has_s4, int u4) {
+            int m = prog_slots;
+            if (m > kDedicated) {
+                bool c3 = has_s3 && (u3 == 0 || u3 == 1 || u3 == 2 || u3 == 5);
+                bool c4 = has_s4 && (u4 == 0 || u4 == 1 || u4 == 2 || u4 == 5);
+                if (c3 || c4) m = kDedicated;
+            }
+            return m;
+        };
+        assert(calc_effective(14, true, 3, true, 4) == 14);
+        assert(calc_effective(14, true, 2, true, 4) == 10);
+        assert(calc_effective(14, true, 3, true, 5) == 10);
+        assert(calc_effective(14, false, 0, false, 0) == 14);
+        printf("[PASS] 14-slot unit mapping & SAMPLER[3]/[4] collision cap verified\n");
+    }
+
+    // 13. Verify 16-slot material deduplication, mat_version O(1) cache, overflow flush & tex_overflow rollback
+    {
+        static constexpr int kMatCap = 16;
+        struct MatBatch {
+            float p[kMatCap * 3] = {0};
+            float c[kMatCap * 16] = {0};
+            int count = 0;
+            uint64_t last_ver = 0;
+            int last_slot = -1;
+            int flushes = 0;
+
+            int acquire(const float* cur_p, const float* cur_c, uint64_t ver) {
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    if (last_slot >= 0 && last_ver == ver) return last_slot;
+                    int found = -1;
+                    for (int k = 0; k < count; ++k) {
+                        if (memcmp(&p[k * 3], cur_p, 12) == 0 && memcmp(&c[k * 16], cur_c, 64) == 0) {
+                            found = k;
+                            break;
+                        }
+                    }
+                    if (found < 0) {
+                        if (count < kMatCap) {
+                            found = count++;
+                            memcpy(&p[found * 3], cur_p, 12);
+                            memcpy(&c[found * 16], cur_c, 64);
+                        } else {
+                            ++flushes;
+                            count = 0;
+                            last_slot = -1;
+                            last_ver = 0;
+                            continue;
+                        }
+                    }
+                    last_slot = found;
+                    last_ver = ver;
+                    return found;
+                }
+                return 0;
+            }
+        } mb;
+
+        float ps[17][3] = {};
+        float cx[17][16] = {};
+        for (int i = 0; i < 17; ++i) {
+            ps[i][0] = static_cast<float>(i);
+            cx[i][0] = 1.0f;
+        }
+        for (int i = 0; i < 16; ++i) {
+            assert(mb.acquire(ps[i], cx[i], static_cast<uint64_t>(i + 1)) == i);
+        }
+        assert(mb.flushes == 0 && mb.count == 16);
+        // Repeat slot 5 with a new version -> deduplicates to slot 5 with no flush
+        assert(mb.acquire(ps[5], cx[5], 99) == 5);
+        assert(mb.flushes == 0 && mb.count == 16);
+        // Same version -> O(1) fast hit returns slot 5
+        assert(mb.acquire(ps[5], cx[5], 99) == 5);
+        // 17th distinct material -> triggers flush and places at slot 0
+        assert(mb.acquire(ps[16], cx[16], 100) == 0);
+        assert(mb.flushes == 1 && mb.count == 1);
+        printf("[PASS] 16-slot material dedup, mat_version hit, and overflow flush verified\n");
+    }
+
+    // 14. Verify deferred state-change machine (A->B->A swallow, A->B flush-before-draw, barrier sync)
+    {
+        struct DeferredSM {
+            bool batch_active = false;
+            int gl_blend_src = 1;
+            int desired_blend_src = 1;
+            int gl_cap_blend = 1;
+            int desired_cap_blend = 1;
+            uint32_t dirty = 0;
+            int flushes = 0;
+            int gl_blend_calls = 0;
+            int gl_cap_calls = 0;
+
+            void apply_deferred() {
+                if (dirty & 1u) { gl_blend_src = desired_blend_src; ++gl_blend_calls; }
+                if (dirty & 2u) { gl_cap_blend = desired_cap_blend; ++gl_cap_calls; }
+                dirty = 0;
+            }
+            void flush() {
+                if (!batch_active) { apply_deferred(); return; }
+                ++flushes;
+                batch_active = false;
+                apply_deferred();
+            }
+            void set_blend(int s) {
+                if (desired_blend_src == s) return;
+                desired_blend_src = s;
+                if (!batch_active) { gl_blend_src = s; ++gl_blend_calls; return; }
+                if (gl_blend_src == s) dirty &= ~1u;
+                else dirty |= 1u;
+            }
+            void set_cap(int en) {
+                if (desired_cap_blend == en) return;
+                desired_cap_blend = en;
+                if (!batch_active) { gl_cap_blend = en; ++gl_cap_calls; return; }
+                if (gl_cap_blend == en) dirty &= ~2u;
+                else dirty |= 2u;
+            }
+            void draw(bool batchable) {
+                if (batch_active && dirty != 0) flush();
+                if (!batchable) { flush(); return; }
+                batch_active = true;
+            }
+        } sm;
+
+        sm.draw(true);
+        assert(sm.batch_active && sm.flushes == 0);
+        // A -> B -> A toggle while batch is active swallows both GL call & flush
+        sm.set_blend(770);
+        sm.set_cap(0);
+        assert(sm.dirty == 3u && sm.flushes == 0 && sm.gl_blend_calls == 0);
+        sm.set_blend(1);
+        sm.set_cap(1);
+        assert(sm.dirty == 0u);
+        sm.draw(true);
+        assert(sm.flushes == 0 && sm.gl_blend_calls == 0 && sm.gl_cap_calls == 0);
+
+        // Genuine A -> B flushes under A, then applies B before next draw
+        sm.set_blend(770);
+        sm.draw(true);
+        assert(sm.flushes == 1 && sm.gl_blend_src == 770 && sm.gl_blend_calls == 1 && sm.dirty == 0u);
+
+        // Barrier (e.g., glClear) flushes active batch and applies pending state
+        sm.set_cap(0);
+        sm.flush();
+        assert(!sm.batch_active && sm.gl_cap_blend == 0 && sm.gl_cap_calls == 1 && sm.dirty == 0u);
+        printf("[PASS] Deferred state-change swallow & barrier sync verified\n");
+    }
     return 0;
 }

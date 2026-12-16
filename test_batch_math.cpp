@@ -717,20 +717,31 @@ int main() {
             }
             bool has3 = orig_fs.find("SAMPLER[3]") != std::string::npos;
             bool has4 = orig_fs.find("SAMPLER[4]") != std::string::npos;
-            if (num_tex > 10) {
-                if (has3) decls += "uniform sampler2D BATCH_LIGHTMAP_TEX;\n";
-                if (has4) decls += "uniform sampler2D BATCH_OCEAN_TEX;\n";
-            }
             decls += "vec4 DstBatchSampleTex(vec2 uv, float s) { return texture2D(BATCH_TEX0, uv); }\n";
 
             std::string pre_main = orig_fs.substr(0, main_pos);
             std::string main_hdr = orig_fs.substr(main_pos, if_pos - main_pos);
             std::string post_if = orig_fs.substr(endif_pos);
             if (num_tex > 10) {
+                size_t first_sampler = pre_main.find("uniform sampler2D SAMPLER[");
                 size_t pos = 0;
                 while ((pos = pre_main.find("uniform sampler2D SAMPLER[", pos)) != std::string::npos) {
                     pre_main.insert(pos, "// ");
                     pos += 29;
+                }
+                if (has3 || has4) {
+                    std::string top_samplers;
+                    if (has3) top_samplers += "uniform sampler2D BATCH_LIGHTMAP_TEX;\n";
+                    if (has4) top_samplers += "uniform sampler2D BATCH_OCEAN_TEX;\n";
+                    size_t ins_pos = (first_sampler != std::string::npos) ? first_sampler : 0;
+                    if (first_sampler != std::string::npos) {
+                        size_t endif_after = pre_main.find("#endif", first_sampler);
+                        if (endif_after != std::string::npos) {
+                            size_t nl = pre_main.find('\n', endif_after);
+                            ins_pos = (nl != std::string::npos) ? (nl + 1) : pre_main.size();
+                        }
+                    }
+                    pre_main.insert(ins_pos, top_samplers);
                 }
                 if (has3) {
                     replace_all(pre_main, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
@@ -766,10 +777,10 @@ int main() {
                 out_fs.replace(0, mp, head);
                 mp = out_fs.find("void main(");
                 size_t bp = out_fs.find('{', mp);
-                const char* inject = "\n    int _dst_mi = int(PS_MAT_IDX + 0.5);\n    vec3 _dst_params = BATCH_PARAMS[_dst_mi];\n    mat4 _dst_cxform = BATCH_COLOUR_XFORM[_dst_mi];\n";
+                const char* inject = "\n    int _dst_mi = int(PS_MAT_IDX + 0.5);\n    vec3 _dst_params = BATCH_PARAMS[_dst_mi];\n";
                 out_fs.insert(bp + 1, inject);
                 size_t bs = bp + 1 + strlen(inject);
-                replace_whole_token(out_fs, bs, "COLOUR_XFORM", "_dst_cxform");
+                replace_whole_token(out_fs, bs, "COLOUR_XFORM", "BATCH_COLOUR_XFORM[_dst_mi]");
                 replace_whole_token(out_fs, bs, "PARAMS", "_dst_params");
             }
             return true;
@@ -813,6 +824,10 @@ int main() {
         assert(out_anim.find("#define ALPHA_TEST _dst_params.x") != std::string::npos);
         assert(out_anim.find("#define LIGHT_OVERRIDE _dst_params.y") != std::string::npos);
         assert(out_anim.find("#define BLOOM_TOGGLE _dst_params.z") != std::string::npos);
+        assert(out_anim.find("uniform sampler2D BATCH_LIGHTMAP_TEX;") < out_anim.find("CalculateLightingContribution"));
+        assert(out_anim.find("uniform sampler2D BATCH_OCEAN_TEX;") < out_anim.find("void main("));
+        assert(out_anim.find("colour.rgba * BATCH_COLOUR_XFORM[_dst_mi]") != std::string::npos);
+        assert(out_anim.find("mat4 _dst_cxform") == std::string::npos);
 
         std::string bloom_ps = extract_ps("shaders/anim_bloom.ksh", "anim_bloom.ps");
         std::string out_bloom;

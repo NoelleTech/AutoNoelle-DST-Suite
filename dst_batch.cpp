@@ -707,10 +707,6 @@ static bool RewriteFragmentShaderForBatch(const std::string& orig_fs, int num_te
 
     const bool has_sampler3 = (orig_fs.find("SAMPLER[3]") != std::string::npos);
     const bool has_sampler4 = (orig_fs.find("SAMPLER[4]") != std::string::npos);
-    if (num_tex_slots > 10) {
-        if (has_sampler3) decls += "uniform sampler2D BATCH_LIGHTMAP_TEX;\n";
-        if (has_sampler4) decls += "uniform sampler2D BATCH_OCEAN_TEX;\n";
-    }
 
     if (num_tex_slots == 14) {
         decls +=
@@ -790,7 +786,22 @@ static bool RewriteFragmentShaderForBatch(const std::string& orig_fs, int num_te
     std::string post_if = orig_fs.substr(endif_pos);
 
     if (num_tex_slots > 10) {
+        size_t first_sampler = pre_main.find("uniform sampler2D SAMPLER[");
         CommentOutUniformSamplerArray(pre_main, pre_main.size());
+        if (has_sampler3 || has_sampler4) {
+            std::string top_samplers;
+            if (has_sampler3) top_samplers += "uniform sampler2D BATCH_LIGHTMAP_TEX;\n";
+            if (has_sampler4) top_samplers += "uniform sampler2D BATCH_OCEAN_TEX;\n";
+            size_t ins_pos = (first_sampler != std::string::npos) ? first_sampler : 0;
+            if (first_sampler != std::string::npos) {
+                size_t endif_after = pre_main.find("#endif", first_sampler);
+                if (endif_after != std::string::npos) {
+                    size_t nl = pre_main.find('\n', endif_after);
+                    ins_pos = (nl != std::string::npos) ? (nl + 1) : pre_main.size();
+                }
+            }
+            pre_main.insert(ins_pos, top_samplers);
+        }
         if (has_sampler3) {
             ReplaceAllExact(pre_main, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
             ReplaceAllExact(main_hdr_and_pre_if, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
@@ -848,12 +859,11 @@ static bool RewriteFragmentShaderForBatch(const std::string& orig_fs, int num_te
         const char* inject =
             "\n"
             "    int _dst_mi = int(PS_MAT_IDX + 0.5);\n"
-            "    vec3 _dst_params = BATCH_PARAMS[_dst_mi];\n"
-            "    mat4 _dst_cxform = BATCH_COLOUR_XFORM[_dst_mi];\n";
+            "    vec3 _dst_params = BATCH_PARAMS[_dst_mi];\n";
         out_fs.insert(brace_pos + 1, inject);
 
         const size_t body_start = brace_pos + 1 + strlen(inject);
-        ReplaceWholeToken(out_fs, body_start, "COLOUR_XFORM", "_dst_cxform");
+        ReplaceWholeToken(out_fs, body_start, "COLOUR_XFORM", "BATCH_COLOUR_XFORM[_dst_mi]");
         ReplaceWholeToken(out_fs, body_start, "PARAMS", "_dst_params");
     }
 

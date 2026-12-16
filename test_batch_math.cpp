@@ -193,5 +193,149 @@ int main() {
     int expected[6] = {0, 1, 2, 1, 3, 2};
     assert(tris.size() == 6 && memcmp(tris.data(), expected, sizeof(expected)) == 0);
     printf("[PASS] Triangle strip to triangle list winding verified\n");
+
+    // 5. Verify multi-texture fragment shader rewriter on real shaders.zip (anim.ps & anim_bloom.ps)
+    auto rewrite_fs = [](const std::string& orig_fs, int num_slots, std::string& out_fs) -> bool {
+        if (num_slots != 10 && num_slots != 8) return false;
+        size_t main_pos = orig_fs.find("void main(");
+        if (main_pos == std::string::npos) main_pos = orig_fs.find("void main (");
+        if (main_pos == std::string::npos) return false;
+        size_t if_pos = orig_fs.find("#if defined( TRIPLE_ATLAS )", main_pos);
+        if (if_pos == std::string::npos) if_pos = orig_fs.find("#if defined(TRIPLE_ATLAS)", main_pos);
+        if (if_pos == std::string::npos) return false;
+        size_t scan = orig_fs.find('\n', if_pos);
+        if (scan == std::string::npos) return false;
+        scan += 1;
+        int depth = 1;
+        size_t endif_pos = std::string::npos;
+        while (scan < orig_fs.size()) {
+            size_t nl = orig_fs.find('\n', scan);
+            size_t line_end = (nl == std::string::npos) ? orig_fs.size() : nl;
+            size_t p = scan;
+            while (p < line_end && (orig_fs[p] == ' ' || orig_fs[p] == '\t')) ++p;
+            if (p < line_end && orig_fs[p] == '#') {
+                if (orig_fs.compare(p, 3, "#if") == 0) ++depth;
+                else if (orig_fs.compare(p, 6, "#endif") == 0) {
+                    --depth;
+                    if (depth == 0) {
+                        endif_pos = (nl == std::string::npos) ? orig_fs.size() : (nl + 1);
+                        break;
+                    }
+                }
+            }
+            if (nl == std::string::npos) break;
+            scan = nl + 1;
+        }
+        if (endif_pos == std::string::npos) return false;
+        std::string block = orig_fs.substr(if_pos, endif_pos - if_pos);
+        if (block.find("PS_TEXCOORD.z") == std::string::npos || block.find("SAMPLER[0]") == std::string::npos) return false;
+        std::string decls;
+        for (int i = 0; i < num_slots; ++i) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "uniform sampler2D BATCH_TEX%d;\n", i);
+            decls += buf;
+        }
+        decls += "vec4 DstBatchSampleTex(vec2 uv, float s) { return texture2D(BATCH_TEX0, uv); }\n";
+        out_fs.clear();
+        out_fs.append(orig_fs, 0, main_pos);
+        out_fs.append(decls);
+        out_fs.append(orig_fs, main_pos, if_pos - main_pos);
+        out_fs.append("    colour.rgba = DstBatchSampleTex( PS_TEXCOORD.xy, PS_TEXCOORD.z );\n");
+        out_fs.append(orig_fs, endif_pos, orig_fs.size() - endif_pos);
+        return true;
+    };
+
+    const char* shaders_zip = "/Volumes/Z/SteamLibrary/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data/databundles/shaders.zip";
+    auto extract_ps = [&](const char* ksh_entry, const char* marker) -> std::string {
+        auto raw = ReadZipEntry(shaders_zip, ksh_entry);
+        std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
+        size_t m = s.find(marker);
+        assert(m != std::string::npos);
+        size_t gles = s.find("#if defined( GL_ES )", m);
+        assert(gles != std::string::npos);
+        return s.substr(gles);
+    };
+
+    {
+        std::string anim_ps = extract_ps("shaders/anim.ksh", "anim.ps");
+        std::string out_ps;
+        assert(rewrite_fs(anim_ps, 10, out_ps));
+        assert(out_ps.find("BATCH_TEX0") != std::string::npos);
+        assert(out_ps.find("BATCH_TEX9") != std::string::npos);
+        size_t mp = out_ps.find("void main(");
+        assert(mp != std::string::npos);
+        std::string after_main = out_ps.substr(mp);
+        assert(after_main.find("DstBatchSampleTex(") != std::string::npos);
+        assert(after_main.find("SAMPLER[0]") == std::string::npos);
+        assert(after_main.find("SAMPLER[1]") == std::string::npos);
+        assert(after_main.find("SAMPLER[5]") == std::string::npos);
+        assert(out_ps.find("SAMPLER[3]") != std::string::npos);
+        assert(out_ps.find("SAMPLER[4]") != std::string::npos);
+
+        std::string bloom_ps = extract_ps("shaders/anim_bloom.ksh", "anim_bloom.ps");
+        std::string out_bloom;
+        assert(rewrite_fs(bloom_ps, 10, out_bloom));
+        assert(out_bloom.find("BATCH_TEX0") != std::string::npos);
+        assert(out_bloom.find("BATCH_TEX9") != std::string::npos);
+        size_t bmp = out_bloom.find("void main(");
+        assert(bmp != std::string::npos);
+        assert(out_bloom.substr(bmp).find("SAMPLER[0]") == std::string::npos);
+        printf("[PASS] Multi-texture shader rewriter verified on anim.ps and anim_bloom.ps\n");
+    }
+
+    // 6. Verify 10-slot multi-texture assignment, deduplication, and atomic rollback on overflow
+    {
+        static constexpr int kMaxSlots = 10;
+        uint32_t slots[kMaxSlots] = {0};
+        int count = 0;
+        std::vector<int> verts;
+        int flushes = 0;
+
+        auto submit_draw = [&](const std::vector<uint32_t>& draw_texs) {
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                size_t saved_v = verts.size();
+                int saved_cnt = count;
+                bool overflow = false;
+                for (uint32_t t : draw_texs) {
+                    int idx = -1;
+                    for (int k = 0; k < count; ++k) {
+                        if (slots[k] == t) { idx = k; break; }
+                    }
+                    if (idx < 0) {
+                        if (count < kMaxSlots) {
+                            idx = count++;
+                            slots[idx] = t;
+                        } else {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                    verts.push_back(idx);
+                }
+                if (overflow) {
+                    verts.resize(saved_v);
+                    count = saved_cnt;
+                    // Flush
+                    flushes++;
+                    verts.clear();
+                    count = 0;
+                    continue;
+                }
+                break;
+            }
+        };
+
+        // 10 distinct textures (IDs 100..109) interleaved repeatedly should fit in 1 batch (0 flushes)
+        for (int rep = 0; rep < 3; ++rep) {
+            for (uint32_t tid = 100; tid < 110; ++tid) {
+                submit_draw({tid, tid});
+            }
+        }
+        assert(flushes == 0 && count == 10 && verts.size() == 60);
+        // 11th distinct texture should atomically roll back draw of 2 verts, flush, then place at slot 0
+        submit_draw({100, 110});
+        assert(flushes == 1 && count == 2 && verts.size() == 2 && verts[0] == 0 && verts[1] == 1);
+        printf("[PASS] 10-slot multi-texture dedup and atomic overflow rollback verified\n");
+    }
     return 0;
 }

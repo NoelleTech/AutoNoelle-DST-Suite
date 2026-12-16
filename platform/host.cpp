@@ -244,10 +244,13 @@ void LogMsg(const char* fmt, ...) {
     std::fflush(g_log_file);
 }
 
+std::atomic<bool> g_init_done{false};
+
 void EnsureInit() {
     std::call_once(g_init_once, []() {
         PlatformInit();
         dst::patches::OnInit();
+        g_init_done.store(true, std::memory_order_release);
     });
 }
 

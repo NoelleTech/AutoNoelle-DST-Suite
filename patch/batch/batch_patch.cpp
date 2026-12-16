@@ -1,4 +1,5 @@
 #include "batch_patch.h"
+#include "../../platform/config_parse.h"
 #include "../../platform/gl_api.h"
 #include "../../platform/host.h"
 
@@ -15,6 +16,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    #include <emmintrin.h>
+    #define DST_BATCH_SSE2 1
+#else
+    #define DST_BATCH_SSE2 0
+#endif
 
 namespace dst::batch {
 
@@ -63,7 +71,31 @@ static constexpr int kBatchTexUnits[kMaxBatchTexSlots] = {
     0, 1, 2, 5
 };
 static constexpr int kMaxBatchMatSlots = 16;  // PARAMS + COLOUR_XFORM slots per batch
-static bool g_profile_cpu = false;
+static std::atomic<bool> g_profile_cpu{false};
+static bool g_profile_env_override = false;
+
+static void RefreshProfileFromFile() {
+    if (g_profile_env_override) return;
+    std::FILE* f = std::fopen(dst::host::GetDataFilePath("dst_batch_profile.txt").c_str(), "rb");
+    if (!f) return;
+    char buf[64] = {};
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    if (n == 0) return;
+    bool parsed = false;
+    if (dst::config::ParseToggleString(std::string(buf, n), parsed)) {
+        g_profile_cpu.store(parsed, std::memory_order_relaxed);
+    }
+}
+
+static inline float FastSamplerIdx(float raw_u) {
+    if (raw_u >= 0.0f && raw_u < 6.0f) {
+        if (raw_u < 2.0f) return 0.0f;
+        if (raw_u < 4.0f) return 1.0f;
+        return 2.0f;
+    }
+    return std::floor(raw_u * 0.5f);
+}
 
 static void RefreshModeFromEnvOrFile() {
     static std::atomic<bool> env_checked{false};
@@ -1055,8 +1087,8 @@ struct FrameStats {
     uint64_t total_batch_tex_slots = 0;
     uint64_t total_batch_mat_slots = 0;
     uint64_t suppressed_gl_calls = 0;
-    uint64_t batch_cpu_us = 0;
-    uint64_t flush_cpu_us = 0;
+    uint64_t batch_cpu_ns = 0;
+    uint64_t flush_cpu_ns = 0;
     uint64_t kind_in[5] = {0};
     uint64_t flush_reasons[static_cast<int>(FlushReason::Count)] = {0};
     std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
@@ -1118,6 +1150,7 @@ struct ThreadGLState {
 
     bool prog_synced = false;
     GLuint bound_program = 0;
+    ProgramState* bound_ps = nullptr;
     bool gl_prog_synced = false;
     GLuint gl_program = 0;
 
@@ -1650,8 +1683,8 @@ static void FlushBatch(FlushReason reason) {
     tl.indices_count = 0;
 
     auto t1 = std::chrono::steady_clock::now();
-    tl.stats.flush_cpu_us += static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    tl.stats.flush_cpu_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
 }
 
 static inline const uint8_t* GetBufferReadPtr(GLuint buf_id, const void* ptr_or_off, size_t min_bytes) {
@@ -1766,7 +1799,11 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         return fallback_return();
     }
 
-    ProgramState* ps = FindProgramState(tl.bound_program);
+    ProgramState* ps = tl.bound_ps;
+    if (!ps && tl.bound_program != 0) {
+        ps = FindProgramState(tl.bound_program);
+        tl.bound_ps = ps;
+    }
     if (!ps || ps->kind == ShaderKind::Unknown) {
         FlushBatch(FlushReason::NonPigOrOther);
         return fallback_return();
@@ -1824,10 +1861,11 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
     if (out_tri_indices == 0) return true;
 
     std::chrono::steady_clock::time_point t0;
-    uint64_t flush_us_before = 0;
-    if (g_profile_cpu) {
+    uint64_t flush_ns_before = 0;
+    const bool profile_now = g_profile_cpu.load(std::memory_order_relaxed);
+    if (profile_now) {
         t0 = std::chrono::steady_clock::now();
-        flush_us_before = tl.stats.flush_cpu_us;
+        flush_ns_before = tl.stats.flush_cpu_ns;
     }
 
     size_t elem_size = 0;
@@ -2053,19 +2091,23 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
             }
 
             BatchVertex* dst_v = v_base + saved_verts;
+            float px4[4], py4[4], u4[4], v4[4], s4_out[4];
+            const size_t max_sv = static_cast<size_t>(
+                std::max(std::max(sv[0], sv[1]), std::max(sv[2], sv[3])));
+            const bool all_in_bounds = (max_sv * stride + 16u <= vbo_avail_bytes);
             for (int k = 0; k < 4; ++k) {
                 const size_t byte_off = static_cast<size_t>(sv[k]) * stride;
                 float xyuv[4] = {0, 0, 0, 0};
-                if (byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
+                if (all_in_bounds || byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
                     memcpy(xyuv, raw_verts_base + byte_off, sizeof(xyuv));
                 }
-                const float px = xyuv[0];
-                const float py = xyuv[1];
+                px4[k] = xyuv[0];
+                py4[k] = xyuv[1];
                 const float raw_u = xyuv[2];
-                const float raw_v = xyuv[3];
+                v4[k] = xyuv[3];
 
-                const float sampler_idx = std::floor(raw_u * 0.5f);
-                const float u = raw_u - 2.0f * sampler_idx;
+                const float sampler_idx = FastSamplerIdx(raw_u);
+                u4[k] = raw_u - 2.0f * sampler_idx;
                 float out_s = sampler_idx;
                 if (use_multi_tex) {
                     const int os = (sampler_idx < 0.5f) ? 0
@@ -2073,16 +2115,39 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     out_s = static_cast<float>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
                     if (tex_overflow) break;
                 }
-
-                dst_v[k] = BatchVertex{
-                    mw0 * px + mw4 * py + mw12,
-                    mw1 * px + mw5 * py + mw13,
-                    mw2 * px + mw6 * py + mw14,
-                    u, raw_v, out_s, out_m
-                };
+                s4_out[k] = out_s;
             }
 
             if (!tex_overflow) {
+#if DST_BATCH_SSE2
+                const __m128 vpx = _mm_loadu_ps(px4);
+                const __m128 vpy = _mm_loadu_ps(py4);
+                const __m128 vwx = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(mw0), vpx),
+                                                         _mm_mul_ps(_mm_set1_ps(mw4), vpy)),
+                                              _mm_set1_ps(mw12));
+                const __m128 vwy = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(mw1), vpx),
+                                                         _mm_mul_ps(_mm_set1_ps(mw5), vpy)),
+                                              _mm_set1_ps(mw13));
+                const __m128 vwz = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(mw2), vpx),
+                                                         _mm_mul_ps(_mm_set1_ps(mw6), vpy)),
+                                              _mm_set1_ps(mw14));
+                alignas(16) float wx4[4], wy4[4], wz4[4];
+                _mm_store_ps(wx4, vwx);
+                _mm_store_ps(wy4, vwy);
+                _mm_store_ps(wz4, vwz);
+                for (int k = 0; k < 4; ++k) {
+                    dst_v[k] = BatchVertex{wx4[k], wy4[k], wz4[k], u4[k], v4[k], s4_out[k], out_m};
+                }
+#else
+                for (int k = 0; k < 4; ++k) {
+                    dst_v[k] = BatchVertex{
+                        mw0 * px4[k] + mw4 * py4[k] + mw12,
+                        mw1 * px4[k] + mw5 * py4[k] + mw13,
+                        mw2 * px4[k] + mw6 * py4[k] + mw14,
+                        u4[k], v4[k], s4_out[k], out_m
+                    };
+                }
+#endif
                 const uint16_t b = static_cast<uint16_t>(saved_verts);
                 uint16_t* dst_i = i_base + saved_indices;
                 dst_i[0] = b;
@@ -2102,11 +2167,14 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                 const float mw0 = mw[0], mw1 = mw[1], mw2 = mw[2];
                 const float mw4 = mw[4], mw5 = mw[5], mw6 = mw[6];
                 const float mw12 = mw[12], mw13 = mw[13], mw14 = mw[14];
+                const size_t last_byte_end =
+                    (static_cast<size_t>(first) + static_cast<size_t>(count - 1)) * stride + 16u;
+                const bool all_in_bounds = (last_byte_end <= vbo_avail_bytes);
                 for (GLsizei i = 0; i < count; ++i) {
                     const uint32_t src_v = static_cast<uint32_t>(first + i);
                     const size_t byte_off = static_cast<size_t>(src_v) * stride;
                     float xyuv[4] = {0, 0, 0, 0};
-                    if (byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
+                    if (all_in_bounds || byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
                         memcpy(xyuv, raw_verts_base + byte_off, sizeof(xyuv));
                     }
                     const float px = xyuv[0];
@@ -2114,7 +2182,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     const float raw_u = xyuv[2];
                     const float raw_v = xyuv[3];
 
-                    const float sampler_idx = std::floor(raw_u * 0.5f);
+                    const float sampler_idx = FastSamplerIdx(raw_u);
                     const float u = raw_u - 2.0f * sampler_idx;
                     float out_s = sampler_idx;
                     if (use_multi_tex) {
@@ -2135,11 +2203,14 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                 const float xf0 = xf[0], xf1 = xf[1], xf2 = xf[2];
                 const float xf4 = xf[4], xf5 = xf[5], xf6 = xf[6];
                 const float xf12 = xf[12], xf13 = xf[13], xf14 = xf[14];
+                const size_t last_byte_end =
+                    (static_cast<size_t>(first) + static_cast<size_t>(count - 1)) * stride + 16u;
+                const bool all_in_bounds = (last_byte_end <= vbo_avail_bytes);
                 for (GLsizei i = 0; i < count; ++i) {
                     const uint32_t src_v = static_cast<uint32_t>(first + i);
                     const size_t byte_off = static_cast<size_t>(src_v) * stride;
                     float xyuv[4] = {0, 0, 0, 0};
-                    if (byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
+                    if (all_in_bounds || byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
                         memcpy(xyuv, raw_verts_base + byte_off, sizeof(xyuv));
                     }
                     const float px = xyuv[0];
@@ -2147,7 +2218,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     const float raw_u = xyuv[2];
                     const float raw_v = xyuv[3];
 
-                    const float sampler_idx = std::floor(raw_u * 0.5f);
+                    const float sampler_idx = FastSamplerIdx(raw_u);
                     const float u = raw_u - 2.0f * sampler_idx;
                     float out_s = sampler_idx;
                     if (use_multi_tex) {
@@ -2244,7 +2315,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                 const float raw_u = xyuv[2];
                 const float raw_v = xyuv[3];
 
-                const float sampler_idx = std::floor(raw_u * 0.5f);
+                const float sampler_idx = FastSamplerIdx(raw_u);
                 const float u = raw_u - 2.0f * sampler_idx;
                 float v = raw_v;
 
@@ -2367,12 +2438,12 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         break;
     }
 
-    if (g_profile_cpu) {
+    if (profile_now) {
         auto t1 = std::chrono::steady_clock::now();
-        const uint64_t total_us = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-        const uint64_t flush_delta = tl.stats.flush_cpu_us - flush_us_before;
-        tl.stats.batch_cpu_us += (total_us > flush_delta) ? (total_us - flush_delta) : 0;
+        const uint64_t total_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        const uint64_t flush_delta = tl.stats.flush_cpu_ns - flush_ns_before;
+        tl.stats.batch_cpu_ns += (total_ns > flush_delta) ? (total_ns - flush_delta) : 0;
     }
 
     return true;
@@ -2382,13 +2453,17 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
 
 void Init() {
     std::string env_prof = dst::host::GetEnv("DST_BATCH_PROFILE");
-    if (env_prof == "1" || env_prof == "true") {
-        g_profile_cpu = true;
+    bool parsed_prof = false;
+    if (!env_prof.empty() && dst::config::ParseToggleString(env_prof, parsed_prof)) {
+        g_profile_env_override = true;
+        g_profile_cpu.store(parsed_prof, std::memory_order_relaxed);
+    } else {
+        RefreshProfileFromFile();
     }
     RefreshModeFromEnvOrFile();
     LogMsg("[DSTBatch] V3-polish Initialized (mode=%s, multi-texture %d-slot + %d-mat batcher + deferred state, profile=%s)",
            ModeName(static_cast<BatchMode>(g_batch_mode.load())), kMaxBatchTexSlots, kMaxBatchMatSlots,
-           g_profile_cpu ? "on" : "off");
+           g_profile_cpu.load(std::memory_order_relaxed) ? "on" : "off");
 }
 
 void OnContextReset() {
@@ -2419,6 +2494,7 @@ void OnContextReset() {
 
     tl.prog_synced = false;
     tl.bound_program = 0;
+    tl.bound_ps = nullptr;
     tl.gl_prog_synced = false;
     tl.gl_program = 0;
     tl.vbo_synced = false;
@@ -2445,6 +2521,7 @@ void OnEndOfFrame() {
     tl.stats.frames++;
     if (tl.stats.frames % 30 == 0) {
         RefreshModeFromEnvOrFile();
+        RefreshProfileFromFile();
     }
     if (tl.stats.frames % 60 == 0) {
         auto now = std::chrono::steady_clock::now();
@@ -2463,7 +2540,8 @@ void OnEndOfFrame() {
         const double avg_mat = (tl.stats.pig_batches_out > 0)
                                    ? (static_cast<double>(tl.stats.total_batch_mat_slots) / tl.stats.pig_batches_out)
                                    : 0.0;
-        const uint64_t total_cpu_us = tl.stats.flush_cpu_us + (g_profile_cpu ? tl.stats.batch_cpu_us : 0);
+        const bool prof_on = g_profile_cpu.load(std::memory_order_relaxed);
+        const uint64_t total_cpu_ns = tl.stats.flush_cpu_ns + (prof_on ? tl.stats.batch_cpu_ns : 0);
         const auto* fr = tl.stats.flush_reasons;
         LogMsg("[DSTBatch] mode=%s | FPS=%.1f | total_draws/f=%.1f | anim_in/f=%.1f "
                "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f | "
@@ -2483,8 +2561,8 @@ void OnEndOfFrame() {
                avg_tex,
                avg_mat,
                tl.stats.suppressed_gl_calls / f,
-               (total_cpu_us / 1000.0) / f,
-               (tl.stats.flush_cpu_us / 1000.0) / f,
+               (total_cpu_ns / 1000000.0) / f,
+               (tl.stats.flush_cpu_ns / 1000000.0) / f,
                avg_v,
                fr[0] / f, fr[1] / f, fr[2] / f, fr[3] / f, fr[4] / f,
                fr[5] / f, fr[6] / f, fr[7] / f, fr[8] / f);
@@ -2498,8 +2576,8 @@ void OnEndOfFrame() {
         tl.stats.total_batch_tex_slots = 0;
         tl.stats.total_batch_mat_slots = 0;
         tl.stats.suppressed_gl_calls = 0;
-        tl.stats.batch_cpu_us = 0;
-        tl.stats.flush_cpu_us = 0;
+        tl.stats.batch_cpu_ns = 0;
+        tl.stats.flush_cpu_ns = 0;
         memset(tl.stats.kind_in, 0, sizeof(tl.stats.kind_in));
         memset(tl.stats.flush_reasons, 0, sizeof(tl.stats.flush_reasons));
         tl.stats.window_start = now;
@@ -2511,7 +2589,7 @@ void OnEndOfFrame() {
 // -----------------------------------------------------------------------------
 
 void DST_GL_APIENTRY Hook_glActiveTexture(GLenum texture) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     const int unit = static_cast<int>(texture - GL_TEXTURE0);
     if (unit >= 0 && unit < 16) {
         if (tl.active_tex_synced && tl.active_tex_unit == unit) {
@@ -2525,7 +2603,7 @@ void DST_GL_APIENTRY Hook_glActiveTexture(GLenum texture) {
 }
 
 void DST_GL_APIENTRY Hook_glBindTexture(GLenum target, GLuint texture) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
         if (tl.tex_synced[tl.active_tex_unit] && tl.bound_tex_2d[tl.active_tex_unit] == texture) {
             tl.stats.suppressed_gl_calls++;
@@ -2541,7 +2619,7 @@ void DST_GL_APIENTRY Hook_glBindTexture(GLenum target, GLuint texture) {
 }
 
 void DST_GL_APIENTRY Hook_glDeleteTextures(GLsizei n, const GLuint* textures) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     if (textures && n > 0) {
         for (GLsizei i = 0; i < n; ++i) {
@@ -2563,13 +2641,13 @@ void DST_GL_APIENTRY Hook_glDeleteTextures(GLsizei n, const GLuint* textures) {
 }
 
 void DST_GL_APIENTRY Hook_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 }
 
 void DST_GL_APIENTRY Hook_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid* data) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
         CheckAndTagPigmanMip(tl.bound_tex_2d[tl.active_tex_unit], width, height, imageSize, data);
@@ -2580,7 +2658,7 @@ void DST_GL_APIENTRY Hook_glCompressedTexImage2D(GLenum target, GLint level, GLe
 }
 
 void DST_GL_APIENTRY Hook_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid* data) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     if (target == GL_TEXTURE_2D && xoffset == 0 && yoffset == 0 && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
         CheckAndTagPigmanMip(tl.bound_tex_2d[tl.active_tex_unit], width, height, imageSize, data);
@@ -2591,13 +2669,13 @@ void DST_GL_APIENTRY Hook_glCompressedTexSubImage2D(GLenum target, GLint level, 
 }
 
 void DST_GL_APIENTRY Hook_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     real_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
 }
 
 GLuint DST_GL_APIENTRY Hook_glCreateShader(GLenum shaderType) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     GLuint s = real_glCreateShader(shaderType);
     if (s) {
         std::lock_guard<std::mutex> lk(g_prog_mutex);
@@ -2607,7 +2685,7 @@ GLuint DST_GL_APIENTRY Hook_glCreateShader(GLenum shaderType) {
 }
 
 void DST_GL_APIENTRY Hook_glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (string && count > 0) {
         std::string combined;
         for (GLsizei i = 0; i < count; ++i) {
@@ -2622,7 +2700,7 @@ void DST_GL_APIENTRY Hook_glShaderSource(GLuint shader, GLsizei count, const GLc
 }
 
 void DST_GL_APIENTRY Hook_glDeleteShader(GLuint shader) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     {
         std::lock_guard<std::mutex> lk(g_prog_mutex);
         g_shaders.erase(shader);
@@ -2631,7 +2709,7 @@ void DST_GL_APIENTRY Hook_glDeleteShader(GLuint shader) {
 }
 
 GLuint DST_GL_APIENTRY Hook_glCreateProgram(void) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     GLuint p = real_glCreateProgram();
     if (p) {
         std::lock_guard<std::mutex> lk(g_prog_mutex);
@@ -2641,7 +2719,7 @@ GLuint DST_GL_APIENTRY Hook_glCreateProgram(void) {
 }
 
 void DST_GL_APIENTRY Hook_glAttachShader(GLuint program, GLuint shader) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     {
         std::lock_guard<std::mutex> lk(g_prog_mutex);
         ProgramState* ps = GetOrCreateProgramStateLocked(program);
@@ -2655,7 +2733,7 @@ void DST_GL_APIENTRY Hook_glAttachShader(GLuint program, GLuint shader) {
 }
 
 void DST_GL_APIENTRY Hook_glLinkProgram(GLuint program) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (tl.batch_active && tl.batch_ps && tl.batch_ps->orig_prog == program) {
         FlushBatch(FlushReason::StateChange);
     }
@@ -2700,11 +2778,14 @@ void DST_GL_APIENTRY Hook_glLinkProgram(GLuint program) {
                    program, ShaderKindName(k), ps->batch_prog, ps->orig_pos2d_uv_loc,
                    ps->multi_tex_slots, ps->multi_mat_slots, ps->is_triple_atlas ? 1 : 0);
         }
+        if (tl.bound_program == program) {
+            tl.bound_ps = ps;
+        }
     }
 }
 
 void DST_GL_APIENTRY Hook_glDeleteProgram(GLuint program) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     if (tl.batch_ps && tl.batch_ps->orig_prog == program) {
         tl.batch_ps = nullptr;
@@ -2712,6 +2793,7 @@ void DST_GL_APIENTRY Hook_glDeleteProgram(GLuint program) {
     }
     if (tl.bound_program == program) {
         tl.bound_program = 0;
+        tl.bound_ps = nullptr;
         tl.prog_synced = false;
     }
     if (tl.gl_program == program) {
@@ -2734,12 +2816,13 @@ void DST_GL_APIENTRY Hook_glDeleteProgram(GLuint program) {
 }
 
 void DST_GL_APIENTRY Hook_glUseProgram(GLuint program) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (tl.prog_synced && tl.bound_program == program) {
         tl.stats.suppressed_gl_calls++;
         return;
     }
     tl.bound_program = program;
+    tl.bound_ps = FindProgramState(program);
     tl.prog_synced = true;
     if (!tl.batch_active) {
         SyncProgramToGL();
@@ -2747,18 +2830,22 @@ void DST_GL_APIENTRY Hook_glUseProgram(GLuint program) {
 }
 
 GLint DST_GL_APIENTRY Hook_glGetUniformLocation(GLuint program, const GLchar* name) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     return real_glGetUniformLocation(program, name);
 }
 
 GLint DST_GL_APIENTRY Hook_glGetAttribLocation(GLuint program, const GLchar* name) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     return real_glGetAttribLocation(program, name);
 }
 
 // Returns true if handled/deferred (caller should skip calling real_glUniform*)
 static bool DeferUniformInt(GLint loc, GLsizei count, const GLint* v) {
-    ProgramState* ps = FindProgramState(tl.bound_program);
+    ProgramState* ps = tl.bound_ps;
+    if (!ps && tl.bound_program != 0) {
+        ps = FindProgramState(tl.bound_program);
+        tl.bound_ps = ps;
+    }
     if (!ps || ps->kind == ShaderKind::Unknown || loc < 0 || !v || count <= 0) return false;
     ProgramState::UTag tag = ps->LookupLoc(loc);
     int t = static_cast<int>(tag);
@@ -2782,7 +2869,11 @@ static bool DeferUniformInt(GLint loc, GLsizei count, const GLint* v) {
 }
 
 static bool DeferUniformFloat(GLint loc, int vec_size, GLsizei count, const GLfloat* v) {
-    ProgramState* ps = FindProgramState(tl.bound_program);
+    ProgramState* ps = tl.bound_ps;
+    if (!ps && tl.bound_program != 0) {
+        ps = FindProgramState(tl.bound_program);
+        tl.bound_ps = ps;
+    }
     if (!ps || ps->kind == ShaderKind::Unknown || loc < 0 || !v || count <= 0) return false;
     ProgramState::UTag tag = ps->LookupLoc(loc);
     if (tag == ProgramState::UTag::None) return false;
@@ -2856,39 +2947,39 @@ static bool DeferUniformFloat(GLint loc, int vec_size, GLsizei count, const GLfl
 }
 
 void DST_GL_APIENTRY Hook_glUniform1i(GLint location, GLint v0) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (DeferUniformInt(location, 1, &v0)) return;
     SyncProgramToGL();
     real_glUniform1i(location, v0);
 }
 
 void DST_GL_APIENTRY Hook_glUniform1iv(GLint location, GLsizei count, const GLint* value) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (DeferUniformInt(location, count, value)) return;
     SyncProgramToGL();
     real_glUniform1iv(location, count, value);
 }
 
 void DST_GL_APIENTRY Hook_glUniform1f(GLint location, GLfloat v0) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     SyncProgramToGL();
     if (real_glUniform1f) real_glUniform1f(location, v0);
 }
 
 void DST_GL_APIENTRY Hook_glUniform1fv(GLint location, GLsizei count, const GLfloat* value) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     SyncProgramToGL();
     if (real_glUniform1fv) real_glUniform1fv(location, count, value);
 }
 
 void DST_GL_APIENTRY Hook_glUniform2fv(GLint location, GLsizei count, const GLfloat* value) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     SyncProgramToGL();
     if (real_glUniform2fv) real_glUniform2fv(location, count, value);
 }
 
 void DST_GL_APIENTRY Hook_glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     float arr[3] = {v0, v1, v2};
     if (DeferUniformFloat(location, 3, 1, arr)) return;
     SyncProgramToGL();
@@ -2896,14 +2987,14 @@ void DST_GL_APIENTRY Hook_glUniform3f(GLint location, GLfloat v0, GLfloat v1, GL
 }
 
 void DST_GL_APIENTRY Hook_glUniform3fv(GLint location, GLsizei count, const GLfloat* value) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (DeferUniformFloat(location, 3, count, value)) return;
     SyncProgramToGL();
     real_glUniform3fv(location, count, value);
 }
 
 void DST_GL_APIENTRY Hook_glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     float arr[4] = {v0, v1, v2, v3};
     if (DeferUniformFloat(location, 4, 1, arr)) return;
     SyncProgramToGL();
@@ -2911,15 +3002,19 @@ void DST_GL_APIENTRY Hook_glUniform4f(GLint location, GLfloat v0, GLfloat v1, GL
 }
 
 void DST_GL_APIENTRY Hook_glUniform4fv(GLint location, GLsizei count, const GLfloat* value) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (DeferUniformFloat(location, 4, count, value)) return;
     SyncProgramToGL();
     real_glUniform4fv(location, count, value);
 }
 
 void DST_GL_APIENTRY Hook_glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
-    dst::host::EnsureInit();
-    ProgramState* ps = FindProgramState(tl.bound_program);
+    dst::host::EnsureInitFast();
+    ProgramState* ps = tl.bound_ps;
+    if (!ps && tl.bound_program != 0) {
+        ps = FindProgramState(tl.bound_program);
+        tl.bound_ps = ps;
+    }
     if (ps && ps->kind != ShaderKind::Unknown && location >= 0 && value && count >= 1 && transpose == GL_FALSE) {
         ProgramState::UTag tag = ps->LookupLoc(location);
         if (tag != ProgramState::UTag::None) {
@@ -2950,7 +3045,7 @@ void DST_GL_APIENTRY Hook_glUniformMatrix4fv(GLint location, GLsizei count, GLbo
 }
 
 void DST_GL_APIENTRY Hook_glBindBuffer(GLenum target, GLuint buffer) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (target == GL_ARRAY_BUFFER) {
         if (tl.vbo_synced && tl.bound_vbo == buffer) {
             tl.stats.suppressed_gl_calls++;
@@ -2983,7 +3078,7 @@ void DST_GL_APIENTRY Hook_glBindBuffer(GLenum target, GLuint buffer) {
 }
 
 void DST_GL_APIENTRY Hook_glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     const GLuint id = (target == GL_ARRAY_BUFFER) ? tl.bound_vbo
                     : (target == GL_ELEMENT_ARRAY_BUFFER ? ((tl.bound_vao != 0) ? CurrentVAO().elem_buffer : tl.bound_ibo) : 0);
     if (id != 0 && size >= 0) {
@@ -2995,7 +3090,7 @@ void DST_GL_APIENTRY Hook_glBufferData(GLenum target, GLsizeiptr size, const GLv
 }
 
 void DST_GL_APIENTRY Hook_glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     const GLuint id = (target == GL_ARRAY_BUFFER) ? tl.bound_vbo
                     : (target == GL_ELEMENT_ARRAY_BUFFER ? ((tl.bound_vao != 0) ? CurrentVAO().elem_buffer : tl.bound_ibo) : 0);
     if (id != 0 && data && offset >= 0 && size > 0) {
@@ -3009,7 +3104,7 @@ void DST_GL_APIENTRY Hook_glBufferSubData(GLenum target, GLintptr offset, GLsize
 }
 
 void* DST_GL_APIENTRY Hook_glMapBuffer(GLenum target, GLenum access) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     void* p = real_glMapBuffer(target, access);
     const GLuint id = (target == GL_ARRAY_BUFFER) ? tl.bound_vbo
                     : (target == GL_ELEMENT_ARRAY_BUFFER ? ((tl.bound_vao != 0) ? CurrentVAO().elem_buffer : tl.bound_ibo) : 0);
@@ -3023,7 +3118,7 @@ void* DST_GL_APIENTRY Hook_glMapBuffer(GLenum target, GLenum access) {
 }
 
 GLboolean DST_GL_APIENTRY Hook_glUnmapBuffer(GLenum target) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     const GLuint id = (target == GL_ARRAY_BUFFER) ? tl.bound_vbo
                     : (target == GL_ELEMENT_ARRAY_BUFFER ? ((tl.bound_vao != 0) ? CurrentVAO().elem_buffer : tl.bound_ibo) : 0);
     if (id != 0) {
@@ -3037,7 +3132,7 @@ GLboolean DST_GL_APIENTRY Hook_glUnmapBuffer(GLenum target) {
 }
 
 void DST_GL_APIENTRY Hook_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     if (buffers && n > 0) {
         std::lock_guard<std::mutex> lk(g_buf_mutex);
@@ -3061,7 +3156,7 @@ void DST_GL_APIENTRY Hook_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
 }
 
 void DST_GL_APIENTRY Hook_glBindVertexArray(GLuint array) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (tl.vao_synced && tl.bound_vao == array) {
         tl.stats.suppressed_gl_calls++;
         return;
@@ -3073,7 +3168,7 @@ void DST_GL_APIENTRY Hook_glBindVertexArray(GLuint array) {
 }
 
 void DST_GL_APIENTRY Hook_glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid* pointer) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (index < 16) {
         AttribDesc& a = CurrentVAO().attribs[index];
         if (a.ptr_synced && a.size == size && a.type == type &&
@@ -3094,7 +3189,7 @@ void DST_GL_APIENTRY Hook_glVertexAttribPointer(GLuint index, GLint size, GLenum
 }
 
 void DST_GL_APIENTRY Hook_glEnableVertexAttribArray(GLuint index) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (index < 16) {
         AttribDesc& a = CurrentVAO().attribs[index];
         if (a.enabled_known && a.enabled) {
@@ -3108,7 +3203,7 @@ void DST_GL_APIENTRY Hook_glEnableVertexAttribArray(GLuint index) {
 }
 
 void DST_GL_APIENTRY Hook_glDisableVertexAttribArray(GLuint index) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (index < 16) {
         AttribDesc& a = CurrentVAO().attribs[index];
         if (a.enabled_known && !a.enabled) {
@@ -3122,7 +3217,7 @@ void DST_GL_APIENTRY Hook_glDisableVertexAttribArray(GLuint index) {
 }
 
 void DST_GL_APIENTRY Hook_glBlendFunc(GLenum sfactor, GLenum dfactor) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (tl.desired_state.has_blend && tl.desired_state.blend_srgb == sfactor &&
         tl.desired_state.blend_drgb == dfactor && tl.desired_state.blend_sa == sfactor &&
         tl.desired_state.blend_da == dfactor) {
@@ -3151,7 +3246,7 @@ void DST_GL_APIENTRY Hook_glBlendFunc(GLenum sfactor, GLenum dfactor) {
 }
 
 void DST_GL_APIENTRY Hook_glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (tl.desired_state.has_blend && tl.desired_state.blend_srgb == sfactorRGB &&
         tl.desired_state.blend_drgb == dfactorRGB && tl.desired_state.blend_sa == sfactorAlpha &&
         tl.desired_state.blend_da == dfactorAlpha) {
@@ -3218,17 +3313,17 @@ static void SetInlineCap(GLenum cap, int8_t val) {
 }
 
 void DST_GL_APIENTRY Hook_glEnable(GLenum cap) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     SetInlineCap(cap, 1);
 }
 
 void DST_GL_APIENTRY Hook_glDisable(GLenum cap) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     SetInlineCap(cap, 0);
 }
 
 void DST_GL_APIENTRY Hook_glDepthMask(GLboolean flag) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (tl.desired_state.has_depth_mask && tl.desired_state.depth_mask == flag) {
         tl.stats.suppressed_gl_calls++;
         return;
@@ -3251,7 +3346,7 @@ void DST_GL_APIENTRY Hook_glDepthMask(GLboolean flag) {
 }
 
 void DST_GL_APIENTRY Hook_glDepthFunc(GLenum func) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (tl.desired_state.has_depth_func && tl.desired_state.depth_func == func) {
         tl.stats.suppressed_gl_calls++;
         return;
@@ -3274,7 +3369,7 @@ void DST_GL_APIENTRY Hook_glDepthFunc(GLenum func) {
 }
 
 void DST_GL_APIENTRY Hook_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (tl.desired_state.has_color_mask && tl.desired_state.cm_r == r &&
         tl.desired_state.cm_g == g && tl.desired_state.cm_b == b &&
         tl.desired_state.cm_a == a) {
@@ -3307,50 +3402,50 @@ void DST_GL_APIENTRY Hook_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLb
 }
 
 void DST_GL_APIENTRY Hook_glClear(GLbitfield mask) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     real_glClear(mask);
 }
 
 void DST_GL_APIENTRY Hook_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     real_glScissor(x, y, width, height);
 }
 
 void DST_GL_APIENTRY Hook_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     real_glViewport(x, y, width, height);
 }
 
 void DST_GL_APIENTRY Hook_glBindFramebuffer(GLenum target, GLuint framebuffer) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     if (real_glBindFramebuffer) real_glBindFramebuffer(target, framebuffer);
 }
 
 void DST_GL_APIENTRY Hook_glFinish(void) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     real_glFinish();
 }
 
 void DST_GL_APIENTRY Hook_glFlush(void) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     real_glFlush();
 }
 
 void DST_GL_APIENTRY Hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (!TryBatchDraw(true, mode, 0, count, type, indices)) {
         real_glDrawElements(mode, count, type, indices);
     }
 }
 
 void DST_GL_APIENTRY Hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    dst::host::EnsureInit();
+    dst::host::EnsureInitFast();
     if (!TryBatchDraw(false, mode, first, count, 0, nullptr)) {
         real_glDrawArrays(mode, first, count);
     }

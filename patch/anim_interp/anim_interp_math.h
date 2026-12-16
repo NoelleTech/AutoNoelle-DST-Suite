@@ -553,4 +553,352 @@ inline void InterpolateFrameElements(const DstAnimFrame& f0,
     if (out_snap_count) *out_snap_count = snap_count;
 }
 
+// -----------------------------------------------------------------------------
+// Static (orig_anim, idx0, idx1) Precomputed Transition Cache (frac-independent)
+// -----------------------------------------------------------------------------
+
+enum class PrecompOp : uint8_t {
+    Linear = 0, // Zero trig: covers degenerate / tiny-angle / pure-translation / pure-scale
+    Polar  = 1, // Single sin/cos(theta0 + frac * dtheta)
+};
+
+struct PrecomputedElem {
+    uint16_t index = 0;
+    PrecompOp op = PrecompOp::Linear;
+    uint8_t mirror = 0;
+    float tx0 = 0.0f, dtx = 0.0f;
+    float ty0 = 0.0f, dty = 0.0f;
+    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+    float dp0 = 0.0f, dp1 = 0.0f, dp2 = 0.0f, dp3 = 0.0f;
+    float theta0 = 0.0f, dtheta = 0.0f;
+};
+
+struct PrecomputedFramePair {
+    uint32_t interp_count = 0;
+    uint32_t snap_count = 0;
+    std::vector<PrecomputedElem> moving;
+};
+
+inline void PrecomputeElementPair(uint16_t elem_index,
+                                  const DstAnimElement& e0,
+                                  const DstAnimElement& e1,
+                                  PrecomputedFramePair& out) {
+    // Fast skip for bit-identical static bones (zero runtime work).
+    if (e0.m_a == e1.m_a && e0.m_b == e1.m_b &&
+        e0.m_c == e1.m_c && e0.m_d == e1.m_d &&
+        e0.tx == e1.tx && e0.ty == e1.ty) {
+        ++out.interp_count;
+        return;
+    }
+
+    const float a0 = HalfToFloat(e0.m_a);
+    const float b0 = HalfToFloat(e0.m_b);
+    const float c0 = HalfToFloat(e0.m_c);
+    const float d0 = HalfToFloat(e0.m_d);
+    const float tx0 = HalfToFloat(e0.tx);
+    const float ty0 = HalfToFloat(e0.ty);
+
+    const float a1 = HalfToFloat(e1.m_a);
+    const float b1 = HalfToFloat(e1.m_b);
+    const float c1 = HalfToFloat(e1.m_c);
+    const float d1 = HalfToFloat(e1.m_d);
+    const float tx1 = HalfToFloat(e1.tx);
+    const float ty1 = HalfToFloat(e1.ty);
+
+    const float dtx = tx1 - tx0;
+    const float dty = ty1 - ty0;
+    if (dtx * dtx + dty * dty > 160.0f * 160.0f) {
+        ++out.snap_count;
+        return;
+    }
+
+    auto emit_linear = [&]() {
+        PrecomputedElem pe{};
+        pe.index = elem_index;
+        pe.op = PrecompOp::Linear;
+        pe.tx0 = tx0; pe.dtx = dtx;
+        pe.ty0 = ty0; pe.dty = dty;
+        pe.p0 = a0; pe.dp0 = a1 - a0;
+        pe.p1 = b0; pe.dp1 = b1 - b0;
+        pe.p2 = c0; pe.dp2 = c1 - c0;
+        pe.p3 = d0; pe.dp3 = d1 - d0;
+        out.moving.push_back(pe);
+        ++out.interp_count;
+    };
+
+    const float det0 = a0 * d0 - b0 * c0;
+    const float det1 = a1 * d1 - b1 * c1;
+    if (std::fabs(det0) < 1e-6f || std::fabs(det1) < 1e-6f) {
+        emit_linear();
+        return;
+    }
+
+    const bool mirror0 = det0 < 0.0f;
+    const bool mirror1 = det1 < 0.0f;
+    if (mirror0 != mirror1) {
+        ++out.snap_count;
+        return;
+    }
+
+    const float c0p = mirror0 ? -c0 : c0;
+    const float d0p = mirror0 ? -d0 : d0;
+    const float c1p = mirror1 ? -c1 : c1;
+    const float d1p = mirror1 ? -d1 : d1;
+
+    const float trace0 = a0 + d0p;
+    const float skew0 = b0 - c0p;
+    const float trace1 = a1 + d1p;
+    const float skew1 = b1 - c1p;
+
+    if (trace0 * trace0 + skew0 * skew0 < 1e-10f ||
+        trace1 * trace1 + skew1 * skew1 < 1e-10f) {
+        emit_linear();
+        return;
+    }
+
+    constexpr float kPi = 3.14159265358979323846f;
+    const float theta0 = std::atan2(skew0, trace0);
+    const float theta1 = std::atan2(skew1, trace1);
+    float dtheta = theta1 - theta0;
+    while (dtheta > kPi) dtheta -= 2.0f * kPi;
+    while (dtheta < -kPi) dtheta += 2.0f * kPi;
+
+    if (std::fabs(dtheta) > 1.75f) {
+        ++out.snap_count;
+        return;
+    }
+
+    // For tiny rotations (|dtheta| <= 0.06 rad ~ 3.4 deg), linear matrix blend has max
+    // midpoint scale error < 0.045%, below half a float16 ULP (0.098%), avoiding trig entirely.
+    if (std::fabs(dtheta) <= 0.06f) {
+        emit_linear();
+        return;
+    }
+
+    const float cth0 = std::cos(theta0);
+    const float sth0 = std::sin(theta0);
+    const float s0_00 = cth0 * a0 + sth0 * b0;
+    const float s0_01 = cth0 * c0p + sth0 * d0p;
+    const float s0_10 = -sth0 * a0 + cth0 * b0;
+    const float s0_11 = -sth0 * c0p + cth0 * d0p;
+
+    const float cth1 = std::cos(theta1);
+    const float sth1 = std::sin(theta1);
+    const float s1_00 = cth1 * a1 + sth1 * b1;
+    const float s1_01 = cth1 * c1p + sth1 * d1p;
+    const float s1_10 = -sth1 * a1 + cth1 * b1;
+    const float s1_11 = -sth1 * c1p + cth1 * d1p;
+
+    PrecomputedElem pe{};
+    pe.index = elem_index;
+    pe.op = PrecompOp::Polar;
+    pe.mirror = mirror0 ? 1u : 0u;
+    pe.tx0 = tx0; pe.dtx = dtx;
+    pe.ty0 = ty0; pe.dty = dty;
+    pe.p0 = s0_00; pe.dp0 = s1_00 - s0_00;
+    pe.p1 = s0_01; pe.dp1 = s1_01 - s0_01;
+    pe.p2 = s0_10; pe.dp2 = s1_10 - s0_10;
+    pe.p3 = s0_11; pe.dp3 = s1_11 - s0_11;
+    pe.theta0 = theta0;
+    pe.dtheta = dtheta;
+    out.moving.push_back(pe);
+    ++out.interp_count;
+}
+
+inline void BuildPrecomputedFramePair(const DstAnimFrame& f0,
+                                      const DstAnimFrame& f1,
+                                      PrecomputedFramePair& out) {
+    out.interp_count = 0;
+    out.snap_count = 0;
+    out.moving.clear();
+    if (f0.num_elems == 0 || !f0.elems || f1.num_elems == 0 || !f1.elems) {
+        return;
+    }
+    out.moving.reserve(f0.num_elems);
+
+    uint8_t stack_used[256] = {};
+    std::vector<uint8_t> heap_used;
+    uint8_t* used = stack_used;
+    if (f1.num_elems > 256u) {
+        heap_used.assign(f1.num_elems, 0u);
+        used = heap_used.data();
+    }
+
+    uint8_t stack_matched[256] = {};
+    std::vector<uint8_t> heap_matched;
+    uint8_t* matched = stack_matched;
+    if (f0.num_elems > 256u) {
+        heap_matched.assign(f0.num_elems, 0u);
+        matched = heap_matched.data();
+    }
+
+    for (uint32_t i = 0; i < f0.num_elems; ++i) {
+        const DstAnimElement& e0 = f0.elems[i];
+        if (i < f1.num_elems && !used[i]) {
+            const DstAnimElement& e1 = f1.elems[i];
+            if (e1.layer_hash == e0.layer_hash &&
+                e1.symbol_hash == e0.symbol_hash &&
+                e1.frame_num == e0.frame_num) {
+                used[i] = 1u;
+                matched[i] = 1u;
+                PrecomputeElementPair(static_cast<uint16_t>(i), e0, e1, out);
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < f0.num_elems; ++i) {
+        if (matched[i]) continue;
+        const DstAnimElement& e0 = f0.elems[i];
+        const float tx0 = HalfToFloat(e0.tx);
+        const float ty0 = HalfToFloat(e0.ty);
+
+        uint32_t best_j = UINT32_MAX;
+        bool best_same_frame = false;
+        float best_dist2 = (std::numeric_limits<float>::max)();
+
+        for (uint32_t j = 0; j < f1.num_elems; ++j) {
+            if (used[j]) continue;
+            const DstAnimElement& e1 = f1.elems[j];
+            if (e1.layer_hash != e0.layer_hash || e1.symbol_hash != e0.symbol_hash) {
+                continue;
+            }
+            const bool same_frame = (e1.frame_num == e0.frame_num);
+            if (best_same_frame && !same_frame) {
+                continue;
+            }
+            const float dx = HalfToFloat(e1.tx) - tx0;
+            const float dy = HalfToFloat(e1.ty) - ty0;
+            const float dist2 = dx * dx + dy * dy;
+            if (best_j == UINT32_MAX || (same_frame && !best_same_frame) || dist2 < best_dist2) {
+                best_j = j;
+                best_same_frame = same_frame;
+                best_dist2 = dist2;
+            }
+        }
+
+        if (best_j != UINT32_MAX) {
+            used[best_j] = 1u;
+            PrecomputeElementPair(static_cast<uint16_t>(i), e0, f1.elems[best_j], out);
+        }
+    }
+}
+
+inline void EvaluatePrecomputedFramePair(const DstAnimFrame& f0,
+                                         const PrecomputedFramePair& pair,
+                                         float frac,
+                                         DstAnimElement* out_elems) {
+    if (!out_elems || f0.num_elems == 0 || !f0.elems) return;
+    std::memcpy(out_elems, f0.elems, static_cast<size_t>(f0.num_elems) * sizeof(DstAnimElement));
+
+    for (const PrecomputedElem& pe : pair.moving) {
+        DstAnimElement& dst = out_elems[pe.index];
+        if (pe.op == PrecompOp::Linear) {
+            dst.m_a = FloatToHalf(pe.p0 + frac * pe.dp0);
+            dst.m_b = FloatToHalf(pe.p1 + frac * pe.dp1);
+            dst.m_c = FloatToHalf(pe.p2 + frac * pe.dp2);
+            dst.m_d = FloatToHalf(pe.p3 + frac * pe.dp3);
+        } else {
+            const float s_00 = pe.p0 + frac * pe.dp0;
+            const float s_01 = pe.p1 + frac * pe.dp1;
+            const float s_10 = pe.p2 + frac * pe.dp2;
+            const float s_11 = pe.p3 + frac * pe.dp3;
+            const float theta = pe.theta0 + frac * pe.dtheta;
+            const float cth = std::cos(theta);
+            const float sth = std::sin(theta);
+            const float out_a = cth * s_00 - sth * s_10;
+            const float out_b = sth * s_00 + cth * s_10;
+            float out_c = cth * s_01 - sth * s_11;
+            float out_d = sth * s_01 + cth * s_11;
+            if (pe.mirror) {
+                out_c = -out_c;
+                out_d = -out_d;
+            }
+            dst.m_a = FloatToHalf(out_a);
+            dst.m_b = FloatToHalf(out_b);
+            dst.m_c = FloatToHalf(out_c);
+            dst.m_d = FloatToHalf(out_d);
+        }
+        dst.tx = FloatToHalf(pe.tx0 + frac * pe.dtx);
+        dst.ty = FloatToHalf(pe.ty0 + frac * pe.dty);
+    }
+}
+
+// 2-way set-associative thread-local cache of frac-independent (anim, idx0, idx1) decompositions.
+class FramePairCache {
+public:
+    static constexpr size_t kNumSets = 1024; // 2048 total cached frame pairs
+
+    FramePairCache() : sets_(kNumSets) {}
+
+    void Clear() {
+        for (auto& s : sets_) {
+            for (int w = 0; w < 2; ++w) {
+                s.ways[w].anim = nullptr;
+                s.ways[w].f0_elems = nullptr;
+                s.ways[w].f1_elems = nullptr;
+                s.ways[w].pair.moving.clear();
+            }
+            s.lru_victim = 0;
+        }
+    }
+
+    const PrecomputedFramePair& GetOrBuild(const DstAnimation* anim,
+                                           uint32_t idx0,
+                                           uint32_t idx1,
+                                           const DstAnimFrame& f0,
+                                           const DstAnimFrame& f1,
+                                           bool* out_hit = nullptr) {
+        Set& set = sets_[HashKey(anim, idx0, idx1)];
+        for (int w = 0; w < 2; ++w) {
+            Slot& s = set.ways[w];
+            if (s.anim == anim && s.idx0 == idx0 && s.idx1 == idx1 &&
+                s.f0_elems == f0.elems && s.f1_elems == f1.elems &&
+                s.f0_num_elems == f0.num_elems && s.f1_num_elems == f1.num_elems) {
+                set.lru_victim = static_cast<uint8_t>(w ^ 1);
+                if (out_hit) *out_hit = true;
+                return s.pair;
+            }
+        }
+        const int w = set.lru_victim & 1;
+        set.lru_victim = static_cast<uint8_t>(w ^ 1);
+        Slot& s = set.ways[w];
+        s.anim = anim;
+        s.idx0 = idx0;
+        s.idx1 = idx1;
+        s.f0_elems = f0.elems;
+        s.f1_elems = f1.elems;
+        s.f0_num_elems = f0.num_elems;
+        s.f1_num_elems = f1.num_elems;
+        BuildPrecomputedFramePair(f0, f1, s.pair);
+        if (out_hit) *out_hit = false;
+        return s.pair;
+    }
+
+private:
+    struct Slot {
+        const DstAnimation* anim = nullptr;
+        uint32_t idx0 = 0;
+        uint32_t idx1 = 0;
+        const DstAnimElement* f0_elems = nullptr;
+        const DstAnimElement* f1_elems = nullptr;
+        uint32_t f0_num_elems = 0;
+        uint32_t f1_num_elems = 0;
+        PrecomputedFramePair pair;
+    };
+
+    struct Set {
+        Slot ways[2];
+        uint8_t lru_victim = 0;
+    };
+
+    static size_t HashKey(const DstAnimation* anim, uint32_t idx0, uint32_t idx1) {
+        uint64_t h = reinterpret_cast<uintptr_t>(anim) >> 4;
+        h ^= (static_cast<uint64_t>(idx0) << 17) | static_cast<uint64_t>(idx1);
+        h *= 11400714819323198485ULL;
+        return static_cast<size_t>(h >> 54) & (kNumSets - 1u);
+    }
+
+    std::vector<Set> sets_;
+};
+
 } // namespace dst::anim_interp

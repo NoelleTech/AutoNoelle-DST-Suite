@@ -28,7 +28,10 @@ std::atomic<uint64_t> g_stats_renders{0};
 std::atomic<uint64_t> g_stats_interp_hits{0};
 std::atomic<uint64_t> g_stats_interp_elems{0};
 std::atomic<uint64_t> g_stats_snap_skips{0};
+std::atomic<uint64_t> g_stats_cache_hits{0};
+std::atomic<uint64_t> g_stats_cache_misses{0};
 std::atomic<uint64_t> g_stats_sim_ticks{0};
+std::atomic<uint64_t> g_cache_gen{1};
 std::atomic<bool> g_sim_sync_active{false};
 std::atomic<int> g_frame_time_scale_x100{100};
 
@@ -155,6 +158,7 @@ void* Hook_Sim_Dtor(void* self, unsigned int flags) {
         g_active_sim.store(nullptr, std::memory_order_release);
         g_sim_sync_active.store(false, std::memory_order_relaxed);
     }
+    g_cache_gen.fetch_add(1, std::memory_order_release);
     return g_orig_SimDtor[Idx] ? g_orig_SimDtor[Idx](self, flags) : self;
 }
 #else
@@ -164,6 +168,7 @@ void Hook_Sim_Dtor(void* self) {
         g_active_sim.store(nullptr, std::memory_order_release);
         g_sim_sync_active.store(false, std::memory_order_relaxed);
     }
+    g_cache_gen.fetch_add(1, std::memory_order_release);
     if (g_orig_SimDtor[Idx]) {
         g_orig_SimDtor[Idx](self);
     }
@@ -392,6 +397,36 @@ void Hook_AnimRenderNode_Render(void* node, void* ctx) {
             DstAnimFrame& f0 = const_cast<DstAnimFrame*>(orig_anim->frames)[fp.idx0];
             const DstAnimFrame& f1 = orig_anim->frames[fp.idx1];
             if (f0.elems && f0.num_elems > 0u && f0.num_elems <= 512u && f1.elems && f1.num_elems > 0u) {
+                thread_local FramePairCache t_pair_cache;
+                thread_local uint64_t t_cache_gen = 0;
+                const uint64_t cur_gen = g_cache_gen.load(std::memory_order_acquire);
+                if (t_cache_gen != cur_gen) {
+                    t_pair_cache.Clear();
+                    t_cache_gen = cur_gen;
+                }
+
+                bool cache_hit = false;
+                const PrecomputedFramePair& pair =
+                    t_pair_cache.GetOrBuild(orig_anim, fp.idx0, fp.idx1, f0, f1, &cache_hit);
+                if (cache_hit) {
+                    g_stats_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    g_stats_cache_misses.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                g_stats_interp_hits.fetch_add(1, std::memory_order_relaxed);
+                if (pair.interp_count > 0) {
+                    g_stats_interp_elems.fetch_add(pair.interp_count, std::memory_order_relaxed);
+                }
+                if (pair.snap_count > 0) {
+                    g_stats_snap_skips.fetch_add(pair.snap_count, std::memory_order_relaxed);
+                }
+
+                if (pair.moving.empty()) {
+                    g_orig_Render(node, ctx);
+                    return;
+                }
+
                 thread_local ScratchBuffer t_ring[8];
                 thread_local uint32_t t_depth = 0;
 
@@ -399,17 +434,7 @@ void Hook_AnimRenderNode_Render(void* node, void* ctx) {
                 ++t_depth;
                 scratch.elems.resize(f0.num_elems);
 
-                uint32_t interp_elems = 0;
-                uint32_t snap_skips = 0;
-                InterpolateFrameElements(f0, f1, fp.frac, scratch.elems.data(), &interp_elems, &snap_skips);
-
-                g_stats_interp_hits.fetch_add(1, std::memory_order_relaxed);
-                if (interp_elems > 0) {
-                    g_stats_interp_elems.fetch_add(interp_elems, std::memory_order_relaxed);
-                }
-                if (snap_skips > 0) {
-                    g_stats_snap_skips.fetch_add(snap_skips, std::memory_order_relaxed);
-                }
+                EvaluatePrecomputedFramePair(f0, pair, fp.frac, scratch.elems.data());
 
                 FrameSwapGuard guard{&f0, f0.elems, &t_depth};
                 f0.elems = scratch.elems.data();
@@ -785,15 +810,20 @@ DST_PLUGIN_EXPORT void DST_PLUGIN_CALL dst_plugin_on_end_of_frame(void) {
         const uint64_t hits = g_stats_interp_hits.exchange(0, std::memory_order_relaxed);
         const uint64_t elems = g_stats_interp_elems.exchange(0, std::memory_order_relaxed);
         const uint64_t snaps = g_stats_snap_skips.exchange(0, std::memory_order_relaxed);
+        const uint64_t chits = g_stats_cache_hits.exchange(0, std::memory_order_relaxed);
+        const uint64_t cmiss = g_stats_cache_misses.exchange(0, std::memory_order_relaxed);
         const uint64_t ticks = g_stats_sim_ticks.exchange(0, std::memory_order_relaxed);
         const double avg_subtick_ms = nz_frames > 0
             ? (static_cast<double>(sum_ms_x100) / 100.0) / static_cast<double>(nz_frames)
+            : 0.0;
+        const double cache_pct = (chits + cmiss) > 0
+            ? (100.0 * static_cast<double>(chits) / static_cast<double>(chits + cmiss))
             : 0.0;
 
         const double ts = static_cast<double>(g_frame_time_scale_x100.load(std::memory_order_relaxed)) / 100.0;
 
         PluginLog(
-            "[DSTAnimInterp] enabled=%d hooks=%d/%d sim_sync=%d ts=%.2f nz_subtick_frames=%llu/120 avg_subtick_ms=%.2f queue_boosts=%llu renders=%llu interp_hits=%llu interp_elems=%llu snap_skips=%llu sim_ticks=%llu",
+            "[DSTAnimInterp] enabled=%d hooks=%d/%d sim_sync=%d ts=%.2f nz_subtick_frames=%llu/120 avg_subtick_ms=%.2f queue_boosts=%llu renders=%llu interp_hits=%llu interp_elems=%llu snap_skips=%llu cache=%.1f%%(%llu/%llu) sim_ticks=%llu",
             g_enabled.load(std::memory_order_relaxed) ? 1 : 0,
             g_hooks_installed.load(std::memory_order_relaxed),
             g_hooks_expected.load(std::memory_order_relaxed),
@@ -806,6 +836,9 @@ DST_PLUGIN_EXPORT void DST_PLUGIN_CALL dst_plugin_on_end_of_frame(void) {
             static_cast<unsigned long long>(hits),
             static_cast<unsigned long long>(elems),
             static_cast<unsigned long long>(snaps),
+            cache_pct,
+            static_cast<unsigned long long>(chits),
+            static_cast<unsigned long long>(chits + cmiss),
             static_cast<unsigned long long>(ticks));
     }
 }

@@ -1,42 +1,30 @@
-#ifndef GL_SILENCE_DEPRECATION
-#define GL_SILENCE_DEPRECATION 1
-#endif
-
-#include <OpenGL/OpenGL.h>
-#include <OpenGL/gl.h>
-#include <OpenGL/glext.h>
+#include "batch_patch.h"
+#include "../../platform/gl_api.h"
+#include "../../platform/host.h"
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <mutex>
-#include <objc/message.h>
-#include <objc/runtime.h>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#define DYLD_INTERPOSE(_replacement, _replacee) \
-    __attribute__((used)) static struct { \
-        const void* replacement; \
-        const void* replacee; \
-    } _interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
-        (const void*)(unsigned long)&_replacement, \
-        (const void*)(unsigned long)&_replacee \
-    };
+namespace dst::batch {
 
 namespace {
 
+using namespace dst::gl;
+using dst::host::LogMsg;
+
 // -----------------------------------------------------------------------------
-// Mode & Logging
+// Mode & Configuration
 // -----------------------------------------------------------------------------
 
 enum class BatchMode : int {
@@ -46,10 +34,7 @@ enum class BatchMode : int {
     All = 3,
 };
 
-static std::atomic<int> g_batch_mode{static_cast<int>(BatchMode::Pigman)};
-static std::once_flag g_init_once;
-static std::mutex g_log_mutex;
-static FILE* g_log_file = nullptr;
+static std::atomic<int> g_batch_mode{static_cast<int>(BatchMode::All)};
 
 static const char* ModeName(BatchMode m) {
     switch (m) {
@@ -58,17 +43,17 @@ static const char* ModeName(BatchMode m) {
         case BatchMode::Pigman: return "pigman";
         case BatchMode::All: return "all";
     }
-    return "pigman";
+    return "all";
 }
 
 static BatchMode ParseModeString(const char* s) {
-    if (!s) return BatchMode::Pigman;
+    if (!s) return BatchMode::All;
     while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
     if (strncmp(s, "off", 3) == 0) return BatchMode::Off;
     if (strncmp(s, "telemetry", 9) == 0) return BatchMode::Telemetry;
     if (strncmp(s, "all", 3) == 0) return BatchMode::All;
     if (strncmp(s, "pigman", 6) == 0) return BatchMode::Pigman;
-    return BatchMode::Pigman;
+    return BatchMode::All;
 }
 
 static constexpr int kDedicatedTexSlots = 10; // GL_TEXTURE6..GL_TEXTURE15 (dedicated, zero restore)
@@ -80,184 +65,18 @@ static constexpr int kBatchTexUnits[kMaxBatchTexSlots] = {
 static constexpr int kMaxBatchMatSlots = 16;  // PARAMS + COLOUR_XFORM slots per batch
 static bool g_profile_cpu = false;
 
-static std::string GetLogPath() {
-    const char* home = getenv("HOME");
-    if (!home) home = "/tmp";
-    return std::string(home) + "/Documents/Klei/DoNotStarveTogether/dst_batch_stats.log";
-}
-
-static std::string GetModeFilePath() {
-    const char* home = getenv("HOME");
-    if (!home) home = "/tmp";
-    return std::string(home) + "/Documents/Klei/DoNotStarveTogether/dst_batch_mode.txt";
-}
-
-static void LogMsg(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-static void LogMsg(const char* fmt, ...) {
-    std::lock_guard<std::mutex> lk(g_log_mutex);
-    if (!g_log_file) {
-        g_log_file = fopen(GetLogPath().c_str(), "w");
-        if (!g_log_file) return;
-    }
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(g_log_file, fmt, ap);
-    va_end(ap);
-    fputc('\n', g_log_file);
-    fflush(g_log_file);
-}
-
 static void RefreshModeFromEnvOrFile() {
     static std::atomic<bool> env_checked{false};
     if (!env_checked.exchange(true)) {
-        const char* env_mode = getenv("DST_BATCH_MODE");
-        if (env_mode && *env_mode) {
-            g_batch_mode.store(static_cast<int>(ParseModeString(env_mode)), std::memory_order_relaxed);
+        std::string env_mode = dst::host::GetEnv("DST_BATCH_MODE");
+        if (!env_mode.empty()) {
+            g_batch_mode.store(static_cast<int>(ParseModeString(env_mode.c_str())), std::memory_order_relaxed);
         }
     }
-    FILE* f = fopen(GetModeFilePath().c_str(), "r");
-    if (f) {
-        char buf[64] = {0};
-        if (fgets(buf, sizeof(buf), f)) {
-            g_batch_mode.store(static_cast<int>(ParseModeString(buf)), std::memory_order_relaxed);
-        }
-        fclose(f);
+    std::string file_mode;
+    if (dst::host::ReadBatchModeSetting(file_mode)) {
+        g_batch_mode.store(static_cast<int>(ParseModeString(file_mode.c_str())), std::memory_order_relaxed);
     }
-}
-
-// -----------------------------------------------------------------------------
-// Real OpenGL Function Pointers
-// -----------------------------------------------------------------------------
-
-static void* g_gl_lib = nullptr;
-
-using PFN_dlsym = void* (*)(void*, const char*);
-static PFN_dlsym real_dlsym = nullptr;
-
-static void* (*real_glMapBuffer)(GLenum, GLenum) = nullptr;
-static GLboolean (*real_glUnmapBuffer)(GLenum) = nullptr;
-static void (*real_glBindBuffer)(GLenum, GLuint) = nullptr;
-static void (*real_glBufferData)(GLenum, GLsizeiptr, const GLvoid*, GLenum) = nullptr;
-static void (*real_glBufferSubData)(GLenum, GLintptr, GLsizeiptr, const GLvoid*) = nullptr;
-static void (*real_glGenBuffers)(GLsizei, GLuint*) = nullptr;
-static void (*real_glDeleteBuffers)(GLsizei, const GLuint*) = nullptr;
-static void (*real_glVertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const GLvoid*) = nullptr;
-static void (*real_glEnableVertexAttribArray)(GLuint) = nullptr;
-static void (*real_glDisableVertexAttribArray)(GLuint) = nullptr;
-static void (*real_glBindVertexArray)(GLuint) = nullptr;
-static void (*real_glGenVertexArrays)(GLsizei, GLuint*) = nullptr;
-static void (*real_glGenVertexArraysAPPLE)(GLsizei, GLuint*) = nullptr;
-static void (*real_glBindVertexArrayAPPLE)(GLuint) = nullptr;
-static void (*real_glUseProgram)(GLuint) = nullptr;
-static GLuint (*real_glCreateShader)(GLenum) = nullptr;
-static void (*real_glShaderSource)(GLuint, GLsizei, const GLchar* const*, const GLint*) = nullptr;
-static void (*real_glCompileShader)(GLuint) = nullptr;
-static void (*real_glGetShaderiv)(GLuint, GLenum, GLint*) = nullptr;
-static void (*real_glGetShaderInfoLog)(GLuint, GLsizei, GLsizei*, GLchar*) = nullptr;
-static GLuint (*real_glCreateProgram)(void) = nullptr;
-static void (*real_glAttachShader)(GLuint, GLuint) = nullptr;
-static void (*real_glLinkProgram)(GLuint) = nullptr;
-static void (*real_glGetProgramiv)(GLuint, GLenum, GLint*) = nullptr;
-static void (*real_glGetProgramInfoLog)(GLuint, GLsizei, GLsizei*, GLchar*) = nullptr;
-static void (*real_glDeleteProgram)(GLuint) = nullptr;
-static void (*real_glDeleteShader)(GLuint) = nullptr;
-static void (*real_glBindAttribLocation)(GLuint, GLuint, const GLchar*) = nullptr;
-static GLint (*real_glGetUniformLocation)(GLuint, const GLchar*) = nullptr;
-static GLint (*real_glGetAttribLocation)(GLuint, const GLchar*) = nullptr;
-static void (*real_glUniform1i)(GLint, GLint) = nullptr;
-static void (*real_glUniform1iv)(GLint, GLsizei, const GLint*) = nullptr;
-static void (*real_glUniform1f)(GLint, GLfloat) = nullptr;
-static void (*real_glUniform1fv)(GLint, GLsizei, const GLfloat*) = nullptr;
-static void (*real_glUniform2fv)(GLint, GLsizei, const GLfloat*) = nullptr;
-static void (*real_glUniform3f)(GLint, GLfloat, GLfloat, GLfloat) = nullptr;
-static void (*real_glUniform3fv)(GLint, GLsizei, const GLfloat*) = nullptr;
-static void (*real_glUniform4f)(GLint, GLfloat, GLfloat, GLfloat, GLfloat) = nullptr;
-static void (*real_glUniform4fv)(GLint, GLsizei, const GLfloat*) = nullptr;
-static void (*real_glUniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat*) = nullptr;
-static void (*real_glActiveTexture)(GLenum) = nullptr;
-static void (*real_glCompressedTexImage2D)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const GLvoid*) = nullptr;
-static void (*real_glCompressedTexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const GLvoid*) = nullptr;
-static void (*real_glTexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const GLvoid*) = nullptr;
-static void (*real_glBindFramebuffer)(GLenum, GLuint) = nullptr;
-static void (*real_glBlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum) = nullptr;
-
-static void InstallFlushBufferHook();
-
-template <typename Fn>
-static void ResolveGLSym(Fn& out, const char* name, const char* fallback = nullptr) {
-    if (out) return;
-    void* p = real_dlsym(g_gl_lib, name);
-    if (!p && fallback) p = real_dlsym(g_gl_lib, fallback);
-    if (!p) p = real_dlsym(RTLD_NEXT, name);
-    if (!p && fallback) p = real_dlsym(RTLD_NEXT, fallback);
-    out = reinterpret_cast<Fn>(p);
-}
-
-static void EnsureInit() {
-    std::call_once(g_init_once, []() {
-        real_dlsym = dlsym;
-        g_gl_lib = dlopen("/System/Library/Frameworks/OpenGL.framework/Versions/Current/OpenGL", RTLD_LAZY | RTLD_LOCAL);
-        if (!g_gl_lib) {
-            g_gl_lib = dlopen("/System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib", RTLD_LAZY | RTLD_LOCAL);
-        }
-
-        ResolveGLSym(real_glMapBuffer, "glMapBuffer", "glMapBufferARB");
-        ResolveGLSym(real_glUnmapBuffer, "glUnmapBuffer", "glUnmapBufferARB");
-        ResolveGLSym(real_glBindBuffer, "glBindBuffer", "glBindBufferARB");
-        ResolveGLSym(real_glBufferData, "glBufferData", "glBufferDataARB");
-        ResolveGLSym(real_glBufferSubData, "glBufferSubData", "glBufferSubDataARB");
-        ResolveGLSym(real_glGenBuffers, "glGenBuffers", "glGenBuffersARB");
-        ResolveGLSym(real_glDeleteBuffers, "glDeleteBuffers", "glDeleteBuffersARB");
-        ResolveGLSym(real_glVertexAttribPointer, "glVertexAttribPointer", "glVertexAttribPointerARB");
-        ResolveGLSym(real_glEnableVertexAttribArray, "glEnableVertexAttribArray", "glEnableVertexAttribArrayARB");
-        ResolveGLSym(real_glDisableVertexAttribArray, "glDisableVertexAttribArray", "glDisableVertexAttribArrayARB");
-        ResolveGLSym(real_glBindVertexArray, "glBindVertexArray", "glBindVertexArrayAPPLE");
-        ResolveGLSym(real_glGenVertexArrays, "glGenVertexArrays");
-        ResolveGLSym(real_glGenVertexArraysAPPLE, "glGenVertexArraysAPPLE");
-        ResolveGLSym(real_glBindVertexArrayAPPLE, "glBindVertexArrayAPPLE");
-        ResolveGLSym(real_glUseProgram, "glUseProgram", "glUseProgramObjectARB");
-        ResolveGLSym(real_glCreateShader, "glCreateShader", "glCreateShaderObjectARB");
-        ResolveGLSym(real_glShaderSource, "glShaderSource", "glShaderSourceARB");
-        ResolveGLSym(real_glCompileShader, "glCompileShader", "glCompileShaderARB");
-        ResolveGLSym(real_glGetShaderiv, "glGetShaderiv", "glGetObjectParameterivARB");
-        ResolveGLSym(real_glGetShaderInfoLog, "glGetShaderInfoLog", "glGetInfoLogARB");
-        ResolveGLSym(real_glCreateProgram, "glCreateProgram", "glCreateProgramObjectARB");
-        ResolveGLSym(real_glAttachShader, "glAttachShader", "glAttachObjectARB");
-        ResolveGLSym(real_glLinkProgram, "glLinkProgram", "glLinkProgramARB");
-        ResolveGLSym(real_glGetProgramiv, "glGetProgramiv", "glGetObjectParameterivARB");
-        ResolveGLSym(real_glGetProgramInfoLog, "glGetProgramInfoLog", "glGetInfoLogARB");
-        ResolveGLSym(real_glDeleteProgram, "glDeleteProgram", "glDeleteObjectARB");
-        ResolveGLSym(real_glDeleteShader, "glDeleteShader", "glDeleteObjectARB");
-        ResolveGLSym(real_glBindAttribLocation, "glBindAttribLocation", "glBindAttribLocationARB");
-        ResolveGLSym(real_glGetUniformLocation, "glGetUniformLocation", "glGetUniformLocationARB");
-        ResolveGLSym(real_glGetAttribLocation, "glGetAttribLocation", "glGetAttribLocationARB");
-        ResolveGLSym(real_glUniform1i, "glUniform1i", "glUniform1iARB");
-        ResolveGLSym(real_glUniform1iv, "glUniform1iv", "glUniform1ivARB");
-        ResolveGLSym(real_glUniform1f, "glUniform1f", "glUniform1fARB");
-        ResolveGLSym(real_glUniform1fv, "glUniform1fv", "glUniform1fvARB");
-        ResolveGLSym(real_glUniform2fv, "glUniform2fv", "glUniform2fvARB");
-        ResolveGLSym(real_glUniform3f, "glUniform3f", "glUniform3fARB");
-        ResolveGLSym(real_glUniform3fv, "glUniform3fv", "glUniform3fvARB");
-        ResolveGLSym(real_glUniform4f, "glUniform4f", "glUniform4fARB");
-        ResolveGLSym(real_glUniform4fv, "glUniform4fv", "glUniform4fvARB");
-        ResolveGLSym(real_glUniformMatrix4fv, "glUniformMatrix4fv", "glUniformMatrix4fvARB");
-        ResolveGLSym(real_glActiveTexture, "glActiveTexture", "glActiveTextureARB");
-        ResolveGLSym(real_glCompressedTexImage2D, "glCompressedTexImage2D", "glCompressedTexImage2DARB");
-        ResolveGLSym(real_glCompressedTexSubImage2D, "glCompressedTexSubImage2D", "glCompressedTexSubImage2DARB");
-        ResolveGLSym(real_glTexSubImage2D, "glTexSubImage2D");
-        ResolveGLSym(real_glBindFramebuffer, "glBindFramebuffer", "glBindFramebufferEXT");
-        ResolveGLSym(real_glBlendFuncSeparate, "glBlendFuncSeparate", "glBlendFuncSeparateEXT");
-
-        const char* env_prof = getenv("DST_BATCH_PROFILE");
-        if (env_prof && (strcmp(env_prof, "1") == 0 || strcmp(env_prof, "true") == 0)) {
-            g_profile_cpu = true;
-        }
-        RefreshModeFromEnvOrFile();
-        InstallFlushBufferHook();
-        LogMsg("[DSTBatch] V3-polish Initialized (mode=%s, multi-texture %d-slot + %d-mat batcher + deferred state, profile=%s)",
-               ModeName(static_cast<BatchMode>(g_batch_mode.load())), kMaxBatchTexSlots, kMaxBatchMatSlots,
-               g_profile_cpu ? "on" : "off");
-    });
 }
 
 // -----------------------------------------------------------------------------
@@ -1322,7 +1141,7 @@ struct ThreadGLState {
 
     bool gl_res_initialized = false;
     GLuint batch_vao = 0;
-    void (*batch_bind_vao_fn)(GLuint) = nullptr;
+    PFN_glBindVertexArray batch_bind_vao_fn = nullptr;
     GLuint batch_vbo = 0;
     GLuint batch_ibo = 0;
 
@@ -1406,7 +1225,7 @@ static void ApplyDeferredStatesToGL() {
     if (m & ST_BLEND) {
         if (tl.desired_state.blend_srgb == tl.desired_state.blend_sa &&
             tl.desired_state.blend_drgb == tl.desired_state.blend_da) {
-            glBlendFunc(tl.desired_state.blend_srgb, tl.desired_state.blend_drgb);
+            real_glBlendFunc(tl.desired_state.blend_srgb, tl.desired_state.blend_drgb);
         } else if (real_glBlendFuncSeparate) {
             real_glBlendFuncSeparate(tl.desired_state.blend_srgb, tl.desired_state.blend_drgb,
                                      tl.desired_state.blend_sa, tl.desired_state.blend_da);
@@ -1418,18 +1237,18 @@ static void ApplyDeferredStatesToGL() {
         tl.gl_state.blend_da = tl.desired_state.blend_da;
     }
     if (m & ST_DEPTH_MASK) {
-        glDepthMask(tl.desired_state.depth_mask);
+        real_glDepthMask(tl.desired_state.depth_mask);
         tl.gl_state.has_depth_mask = true;
         tl.gl_state.depth_mask = tl.desired_state.depth_mask;
     }
     if (m & ST_DEPTH_FUNC) {
-        glDepthFunc(tl.desired_state.depth_func);
+        real_glDepthFunc(tl.desired_state.depth_func);
         tl.gl_state.has_depth_func = true;
         tl.gl_state.depth_func = tl.desired_state.depth_func;
     }
     if (m & ST_COLOR_MASK) {
-        glColorMask(tl.desired_state.cm_r, tl.desired_state.cm_g,
-                    tl.desired_state.cm_b, tl.desired_state.cm_a);
+        real_glColorMask(tl.desired_state.cm_r, tl.desired_state.cm_g,
+                         tl.desired_state.cm_b, tl.desired_state.cm_a);
         tl.gl_state.has_color_mask = true;
         tl.gl_state.cm_r = tl.desired_state.cm_r;
         tl.gl_state.cm_g = tl.desired_state.cm_g;
@@ -1438,8 +1257,8 @@ static void ApplyDeferredStatesToGL() {
     }
     for (int i = 0; i < kNumInlineCaps; ++i) {
         if (m & (ST_CAP_BASE << i)) {
-            if (tl.desired_state.caps[i] == 1) glEnable(kInlineCapEnums[i]);
-            else glDisable(kInlineCapEnums[i]);
+            if (tl.desired_state.caps[i] == 1) real_glEnable(kInlineCapEnums[i]);
+            else real_glDisable(kInlineCapEnums[i]);
             tl.gl_state.caps[i] = tl.desired_state.caps[i];
         }
     }
@@ -1450,14 +1269,16 @@ static void EnsureBatchGLResources() {
     if (tl.gl_res_initialized) return;
     tl.gl_res_initialized = true;
 
+    dst::gl::EnsureContextFunctionsLoaded();
+
     if (tl.batch_vbo == 0) real_glGenBuffers(1, &tl.batch_vbo);
     if (tl.batch_ibo == 0) real_glGenBuffers(1, &tl.batch_ibo);
 
-    const char* ver = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    const char* ver = reinterpret_cast<const char*>(real_glGetString(GL_VERSION));
     const bool is_gl2 = (ver != nullptr && ver[0] == '2');
 
     const char* vao_flavor = "none";
-    auto try_create_vao = [&](void (*gen_fn)(GLsizei, GLuint*), void (*bind_fn)(GLuint), const char* flavor) -> bool {
+    auto try_create_vao = [&](PFN_glGenVertexArrays gen_fn, PFN_glBindVertexArray bind_fn, const char* flavor) -> bool {
         if (!gen_fn || !bind_fn) return false;
         GLuint v = 0;
         gen_fn(1, &v);
@@ -1567,7 +1388,7 @@ static void FlushBatch(FlushReason reason) {
                 tex_restores[num_tex_restores++] = SavedTexRestore{unit, tl.bound_tex_2d[unit]};
             }
             real_glActiveTexture(GL_TEXTURE0 + unit);
-            glBindTexture(GL_TEXTURE_2D, desired_tex);
+            real_glBindTexture(GL_TEXTURE_2D, desired_tex);
             changed_active = true;
         }
     };
@@ -1601,7 +1422,7 @@ static void FlushBatch(FlushReason reason) {
                 const int d = unit - 6;
                 if (tl.batch_unit_tex[d] != tl.batch_tex_slots[i]) {
                     real_glActiveTexture(GL_TEXTURE0 + unit);
-                    glBindTexture(GL_TEXTURE_2D, tl.batch_tex_slots[i]);
+                    real_glBindTexture(GL_TEXTURE_2D, tl.batch_tex_slots[i]);
                     tl.batch_unit_tex[d] = tl.batch_tex_slots[i];
                     changed_active = true;
                 }
@@ -1616,7 +1437,7 @@ static void FlushBatch(FlushReason reason) {
                     const int d = unit - 6;
                     if (tl.batch_unit_tex[d] == 0) {
                         real_glActiveTexture(GL_TEXTURE0 + unit);
-                        glBindTexture(GL_TEXTURE_2D, tl.batch_tex_slots[0]);
+                        real_glBindTexture(GL_TEXTURE_2D, tl.batch_tex_slots[0]);
                         tl.batch_unit_tex[d] = tl.batch_tex_slots[0];
                         changed_active = true;
                     }
@@ -1695,13 +1516,13 @@ static void FlushBatch(FlushReason reason) {
     ps->batch_uniforms_synced = true;
 
     if (tl.batch_vao != 0) {
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), GL_UNSIGNED_SHORT, nullptr);
+        real_glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), GL_UNSIGNED_SHORT, nullptr);
     } else {
         real_glEnableVertexAttribArray(0);
         real_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(0));
         real_glEnableVertexAttribArray(1);
         real_glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(sizeof(float) * 3));
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), GL_UNSIGNED_SHORT, nullptr);
+        real_glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), GL_UNSIGNED_SHORT, nullptr);
     }
 
     tl.stats.pig_batches_out++;
@@ -1709,7 +1530,7 @@ static void FlushBatch(FlushReason reason) {
 
     for (int r = num_tex_restores - 1; r >= 0; --r) {
         real_glActiveTexture(GL_TEXTURE0 + tex_restores[r].unit);
-        glBindTexture(GL_TEXTURE_2D, tex_restores[r].prev_tex);
+        real_glBindTexture(GL_TEXTURE_2D, tex_restores[r].prev_tex);
         changed_active = true;
     }
     if (changed_active) {
@@ -2503,11 +2324,71 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
     return true;
 }
 
-static void OnEndOfFrame() {
+} // namespace
+
+void Init() {
+    std::string env_prof = dst::host::GetEnv("DST_BATCH_PROFILE");
+    if (env_prof == "1" || env_prof == "true") {
+        g_profile_cpu = true;
+    }
+    RefreshModeFromEnvOrFile();
+    LogMsg("[DSTBatch] V3-polish Initialized (mode=%s, multi-texture %d-slot + %d-mat batcher + deferred state, profile=%s)",
+           ModeName(static_cast<BatchMode>(g_batch_mode.load())), kMaxBatchTexSlots, kMaxBatchMatSlots,
+           g_profile_cpu ? "on" : "off");
+}
+
+void OnContextReset() {
+    tl.batch_active = false;
+    tl.batch_ps = nullptr;
+    tl.batch_key_version = 0;
+    tl.batch_tex_count = 0;
+    tl.batch_mat_count = 0;
+    tl.last_mat_version = 0;
+    tl.last_mat_slot = -1;
+    tl.verts_count = 0;
+    tl.indices_count = 0;
+
+    tl.gl_res_initialized = false;
+    tl.batch_vao = 0;
+    tl.batch_bind_vao_fn = nullptr;
+    tl.batch_vbo = 0;
+    tl.batch_ibo = 0;
+
+    tl.active_tex_synced = false;
+    tl.active_tex_unit = 0;
+    memset(tl.tex_synced, 0, sizeof(tl.tex_synced));
+    memset(tl.bound_tex_2d, 0, sizeof(tl.bound_tex_2d));
+    memset(tl.batch_unit_tex, 0, sizeof(tl.batch_unit_tex));
+
+    tl.prog_synced = false;
+    tl.bound_program = 0;
+    tl.gl_prog_synced = false;
+    tl.gl_program = 0;
+    tl.vbo_synced = false;
+    tl.bound_vbo = 0;
+    tl.ibo_synced = false;
+    tl.bound_ibo = 0;
+    tl.vao_synced = false;
+    tl.bound_vao = 0;
+    tl.vao0 = VAOState{};
+    tl.vaos.clear();
+    tl.gl_state = RenderState{};
+    tl.desired_state = RenderState{};
+    tl.deferred_state_mask = 0;
+    tl.extra_caps.clear();
+}
+
+const char* GetCurrentModeName() {
+    return ModeName(static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed)));
+}
+
+void OnEndOfFrame() {
     FlushBatch(FlushReason::EndOfFrame);
     tl.stats.frames++;
-    if (tl.stats.frames % 60 == 0) {
+    if (tl.stats.frames % 30 == 0) {
         RefreshModeFromEnvOrFile();
+    }
+    if (tl.stats.frames % 60 == 0) {
         auto now = std::chrono::steady_clock::now();
         double sec = std::chrono::duration<double>(now - tl.stats.window_start).count();
         double fps = (sec > 0.0) ? (60.0 / sec) : 0.0;
@@ -2571,8 +2452,8 @@ static void OnEndOfFrame() {
 // Hooked OpenGL Entry Points
 // -----------------------------------------------------------------------------
 
-static void my_glActiveTexture(GLenum texture) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glActiveTexture(GLenum texture) {
+    dst::host::EnsureInit();
     const int unit = static_cast<int>(texture - GL_TEXTURE0);
     if (unit >= 0 && unit < 16) {
         if (tl.active_tex_synced && tl.active_tex_unit == unit) {
@@ -2585,8 +2466,8 @@ static void my_glActiveTexture(GLenum texture) {
     if (real_glActiveTexture) real_glActiveTexture(texture);
 }
 
-static void my_glBindTexture(GLenum target, GLuint texture) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glBindTexture(GLenum target, GLuint texture) {
+    dst::host::EnsureInit();
     if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
         if (tl.tex_synced[tl.active_tex_unit] && tl.bound_tex_2d[tl.active_tex_unit] == texture) {
             tl.stats.suppressed_gl_calls++;
@@ -2598,11 +2479,11 @@ static void my_glBindTexture(GLenum target, GLuint texture) {
             tl.batch_unit_tex[tl.active_tex_unit - 6] = texture;
         }
     }
-    glBindTexture(target, texture);
+    real_glBindTexture(target, texture);
 }
 
-static void my_glDeleteTextures(GLsizei n, const GLuint* textures) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDeleteTextures(GLsizei n, const GLuint* textures) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
     if (textures && n > 0) {
         for (GLsizei i = 0; i < n; ++i) {
@@ -2620,17 +2501,17 @@ static void my_glDeleteTextures(GLsizei n, const GLuint* textures) {
             }
         }
     }
-    glDeleteTextures(n, textures);
+    real_glDeleteTextures(n, textures);
 }
 
-static void my_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
-    glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
+    real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 }
 
-static void my_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid* data) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid* data) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
     if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
         CheckAndTagPigmanMip(tl.bound_tex_2d[tl.active_tex_unit], width, height, imageSize, data);
@@ -2640,8 +2521,8 @@ static void my_glCompressedTexImage2D(GLenum target, GLint level, GLenum interna
     }
 }
 
-static void my_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid* data) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid* data) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
     if (target == GL_TEXTURE_2D && xoffset == 0 && yoffset == 0 && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
         CheckAndTagPigmanMip(tl.bound_tex_2d[tl.active_tex_unit], width, height, imageSize, data);
@@ -2651,16 +2532,14 @@ static void my_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffs
     }
 }
 
-static void my_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
-    if (real_glTexSubImage2D) {
-        real_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
-    }
+    real_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
 }
 
-static GLuint my_glCreateShader(GLenum shaderType) {
-    EnsureInit();
+GLuint DST_GL_APIENTRY Hook_glCreateShader(GLenum shaderType) {
+    dst::host::EnsureInit();
     GLuint s = real_glCreateShader(shaderType);
     if (s) {
         std::lock_guard<std::mutex> lk(g_prog_mutex);
@@ -2669,8 +2548,8 @@ static GLuint my_glCreateShader(GLenum shaderType) {
     return s;
 }
 
-static void my_glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length) {
+    dst::host::EnsureInit();
     if (string && count > 0) {
         std::string combined;
         for (GLsizei i = 0; i < count; ++i) {
@@ -2684,8 +2563,8 @@ static void my_glShaderSource(GLuint shader, GLsizei count, const GLchar* const*
     real_glShaderSource(shader, count, string, length);
 }
 
-static void my_glDeleteShader(GLuint shader) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDeleteShader(GLuint shader) {
+    dst::host::EnsureInit();
     {
         std::lock_guard<std::mutex> lk(g_prog_mutex);
         g_shaders.erase(shader);
@@ -2693,8 +2572,8 @@ static void my_glDeleteShader(GLuint shader) {
     real_glDeleteShader(shader);
 }
 
-static GLuint my_glCreateProgram(void) {
-    EnsureInit();
+GLuint DST_GL_APIENTRY Hook_glCreateProgram(void) {
+    dst::host::EnsureInit();
     GLuint p = real_glCreateProgram();
     if (p) {
         std::lock_guard<std::mutex> lk(g_prog_mutex);
@@ -2703,8 +2582,8 @@ static GLuint my_glCreateProgram(void) {
     return p;
 }
 
-static void my_glAttachShader(GLuint program, GLuint shader) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glAttachShader(GLuint program, GLuint shader) {
+    dst::host::EnsureInit();
     {
         std::lock_guard<std::mutex> lk(g_prog_mutex);
         ProgramState* ps = GetOrCreateProgramStateLocked(program);
@@ -2717,8 +2596,8 @@ static void my_glAttachShader(GLuint program, GLuint shader) {
     real_glAttachShader(program, shader);
 }
 
-static void my_glLinkProgram(GLuint program) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glLinkProgram(GLuint program) {
+    dst::host::EnsureInit();
     if (tl.batch_active && tl.batch_ps && tl.batch_ps->orig_prog == program) {
         FlushBatch(FlushReason::StateChange);
     }
@@ -2766,8 +2645,8 @@ static void my_glLinkProgram(GLuint program) {
     }
 }
 
-static void my_glDeleteProgram(GLuint program) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDeleteProgram(GLuint program) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
     if (tl.batch_ps && tl.batch_ps->orig_prog == program) {
         tl.batch_ps = nullptr;
@@ -2796,8 +2675,8 @@ static void my_glDeleteProgram(GLuint program) {
     real_glDeleteProgram(program);
 }
 
-static void my_glUseProgram(GLuint program) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUseProgram(GLuint program) {
+    dst::host::EnsureInit();
     if (tl.prog_synced && tl.bound_program == program) {
         tl.stats.suppressed_gl_calls++;
         return;
@@ -2809,13 +2688,13 @@ static void my_glUseProgram(GLuint program) {
     }
 }
 
-static GLint my_glGetUniformLocation(GLuint program, const GLchar* name) {
-    EnsureInit();
+GLint DST_GL_APIENTRY Hook_glGetUniformLocation(GLuint program, const GLchar* name) {
+    dst::host::EnsureInit();
     return real_glGetUniformLocation(program, name);
 }
 
-static GLint my_glGetAttribLocation(GLuint program, const GLchar* name) {
-    EnsureInit();
+GLint DST_GL_APIENTRY Hook_glGetAttribLocation(GLuint program, const GLchar* name) {
+    dst::host::EnsureInit();
     return real_glGetAttribLocation(program, name);
 }
 
@@ -2918,70 +2797,70 @@ static bool DeferUniformFloat(GLint loc, int vec_size, GLsizei count, const GLfl
     return false;
 }
 
-static void my_glUniform1i(GLint location, GLint v0) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniform1i(GLint location, GLint v0) {
+    dst::host::EnsureInit();
     if (DeferUniformInt(location, 1, &v0)) return;
     SyncProgramToGL();
     real_glUniform1i(location, v0);
 }
 
-static void my_glUniform1iv(GLint location, GLsizei count, const GLint* value) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniform1iv(GLint location, GLsizei count, const GLint* value) {
+    dst::host::EnsureInit();
     if (DeferUniformInt(location, count, value)) return;
     SyncProgramToGL();
     real_glUniform1iv(location, count, value);
 }
 
-static void my_glUniform1f(GLint location, GLfloat v0) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniform1f(GLint location, GLfloat v0) {
+    dst::host::EnsureInit();
     SyncProgramToGL();
     if (real_glUniform1f) real_glUniform1f(location, v0);
 }
 
-static void my_glUniform1fv(GLint location, GLsizei count, const GLfloat* value) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniform1fv(GLint location, GLsizei count, const GLfloat* value) {
+    dst::host::EnsureInit();
     SyncProgramToGL();
     if (real_glUniform1fv) real_glUniform1fv(location, count, value);
 }
 
-static void my_glUniform2fv(GLint location, GLsizei count, const GLfloat* value) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniform2fv(GLint location, GLsizei count, const GLfloat* value) {
+    dst::host::EnsureInit();
     SyncProgramToGL();
     if (real_glUniform2fv) real_glUniform2fv(location, count, value);
 }
 
-static void my_glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) {
+    dst::host::EnsureInit();
     float arr[3] = {v0, v1, v2};
     if (DeferUniformFloat(location, 3, 1, arr)) return;
     SyncProgramToGL();
     if (real_glUniform3f) real_glUniform3f(location, v0, v1, v2);
 }
 
-static void my_glUniform3fv(GLint location, GLsizei count, const GLfloat* value) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniform3fv(GLint location, GLsizei count, const GLfloat* value) {
+    dst::host::EnsureInit();
     if (DeferUniformFloat(location, 3, count, value)) return;
     SyncProgramToGL();
     real_glUniform3fv(location, count, value);
 }
 
-static void my_glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
+    dst::host::EnsureInit();
     float arr[4] = {v0, v1, v2, v3};
     if (DeferUniformFloat(location, 4, 1, arr)) return;
     SyncProgramToGL();
     if (real_glUniform4f) real_glUniform4f(location, v0, v1, v2, v3);
 }
 
-static void my_glUniform4fv(GLint location, GLsizei count, const GLfloat* value) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniform4fv(GLint location, GLsizei count, const GLfloat* value) {
+    dst::host::EnsureInit();
     if (DeferUniformFloat(location, 4, count, value)) return;
     SyncProgramToGL();
     real_glUniform4fv(location, count, value);
 }
 
-static void my_glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
+    dst::host::EnsureInit();
     ProgramState* ps = FindProgramState(tl.bound_program);
     if (ps && ps->kind != ShaderKind::Unknown && location >= 0 && value && count >= 1 && transpose == GL_FALSE) {
         ProgramState::UTag tag = ps->LookupLoc(location);
@@ -3012,8 +2891,8 @@ static void my_glUniformMatrix4fv(GLint location, GLsizei count, GLboolean trans
     real_glUniformMatrix4fv(location, count, transpose, value);
 }
 
-static void my_glBindBuffer(GLenum target, GLuint buffer) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glBindBuffer(GLenum target, GLuint buffer) {
+    dst::host::EnsureInit();
     if (target == GL_ARRAY_BUFFER) {
         if (tl.vbo_synced && tl.bound_vbo == buffer) {
             tl.stats.suppressed_gl_calls++;
@@ -3045,8 +2924,8 @@ static void my_glBindBuffer(GLenum target, GLuint buffer) {
     real_glBindBuffer(target, buffer);
 }
 
-static void my_glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage) {
+    dst::host::EnsureInit();
     const GLuint id = (target == GL_ARRAY_BUFFER) ? tl.bound_vbo
                     : (target == GL_ELEMENT_ARRAY_BUFFER ? ((tl.bound_vao != 0) ? CurrentVAO().elem_buffer : tl.bound_ibo) : 0);
     if (id != 0 && size >= 0) {
@@ -3057,8 +2936,8 @@ static void my_glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, 
     real_glBufferData(target, size, data, usage);
 }
 
-static void my_glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data) {
+    dst::host::EnsureInit();
     const GLuint id = (target == GL_ARRAY_BUFFER) ? tl.bound_vbo
                     : (target == GL_ELEMENT_ARRAY_BUFFER ? ((tl.bound_vao != 0) ? CurrentVAO().elem_buffer : tl.bound_ibo) : 0);
     if (id != 0 && data && offset >= 0 && size > 0) {
@@ -3071,8 +2950,8 @@ static void my_glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, 
     real_glBufferSubData(target, offset, size, data);
 }
 
-static void* my_glMapBuffer(GLenum target, GLenum access) {
-    EnsureInit();
+void* DST_GL_APIENTRY Hook_glMapBuffer(GLenum target, GLenum access) {
+    dst::host::EnsureInit();
     void* p = real_glMapBuffer(target, access);
     const GLuint id = (target == GL_ARRAY_BUFFER) ? tl.bound_vbo
                     : (target == GL_ELEMENT_ARRAY_BUFFER ? ((tl.bound_vao != 0) ? CurrentVAO().elem_buffer : tl.bound_ibo) : 0);
@@ -3085,8 +2964,8 @@ static void* my_glMapBuffer(GLenum target, GLenum access) {
     return p;
 }
 
-static GLboolean my_glUnmapBuffer(GLenum target) {
-    EnsureInit();
+GLboolean DST_GL_APIENTRY Hook_glUnmapBuffer(GLenum target) {
+    dst::host::EnsureInit();
     const GLuint id = (target == GL_ARRAY_BUFFER) ? tl.bound_vbo
                     : (target == GL_ELEMENT_ARRAY_BUFFER ? ((tl.bound_vao != 0) ? CurrentVAO().elem_buffer : tl.bound_ibo) : 0);
     if (id != 0) {
@@ -3099,8 +2978,8 @@ static GLboolean my_glUnmapBuffer(GLenum target) {
     return real_glUnmapBuffer(target);
 }
 
-static void my_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
     if (buffers && n > 0) {
         std::lock_guard<std::mutex> lk(g_buf_mutex);
@@ -3123,8 +3002,8 @@ static void my_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     if (real_glDeleteBuffers) real_glDeleteBuffers(n, buffers);
 }
 
-static void my_glBindVertexArray(GLuint array) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glBindVertexArray(GLuint array) {
+    dst::host::EnsureInit();
     if (tl.vao_synced && tl.bound_vao == array) {
         tl.stats.suppressed_gl_calls++;
         return;
@@ -3135,8 +3014,8 @@ static void my_glBindVertexArray(GLuint array) {
     if (real_glBindVertexArray) real_glBindVertexArray(array);
 }
 
-static void my_glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid* pointer) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid* pointer) {
+    dst::host::EnsureInit();
     if (index < 16) {
         AttribDesc& a = CurrentVAO().attribs[index];
         if (a.ptr_synced && a.size == size && a.type == type &&
@@ -3156,8 +3035,8 @@ static void my_glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLbo
     real_glVertexAttribPointer(index, size, type, normalized, stride, pointer);
 }
 
-static void my_glEnableVertexAttribArray(GLuint index) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glEnableVertexAttribArray(GLuint index) {
+    dst::host::EnsureInit();
     if (index < 16) {
         AttribDesc& a = CurrentVAO().attribs[index];
         if (a.enabled_known && a.enabled) {
@@ -3170,8 +3049,8 @@ static void my_glEnableVertexAttribArray(GLuint index) {
     real_glEnableVertexAttribArray(index);
 }
 
-static void my_glDisableVertexAttribArray(GLuint index) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDisableVertexAttribArray(GLuint index) {
+    dst::host::EnsureInit();
     if (index < 16) {
         AttribDesc& a = CurrentVAO().attribs[index];
         if (a.enabled_known && !a.enabled) {
@@ -3184,8 +3063,8 @@ static void my_glDisableVertexAttribArray(GLuint index) {
     real_glDisableVertexAttribArray(index);
 }
 
-static void my_glBlendFunc(GLenum sfactor, GLenum dfactor) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glBlendFunc(GLenum sfactor, GLenum dfactor) {
+    dst::host::EnsureInit();
     if (tl.desired_state.has_blend && tl.desired_state.blend_srgb == sfactor &&
         tl.desired_state.blend_drgb == dfactor && tl.desired_state.blend_sa == sfactor &&
         tl.desired_state.blend_da == dfactor) {
@@ -3200,7 +3079,7 @@ static void my_glBlendFunc(GLenum sfactor, GLenum dfactor) {
         tl.gl_state.has_blend = true;
         tl.gl_state.blend_srgb = tl.gl_state.blend_sa = sfactor;
         tl.gl_state.blend_drgb = tl.gl_state.blend_da = dfactor;
-        glBlendFunc(sfactor, dfactor);
+        real_glBlendFunc(sfactor, dfactor);
         return;
     }
 
@@ -3213,8 +3092,8 @@ static void my_glBlendFunc(GLenum sfactor, GLenum dfactor) {
     else tl.deferred_state_mask |= ST_BLEND;
 }
 
-static void my_glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {
+    dst::host::EnsureInit();
     if (tl.desired_state.has_blend && tl.desired_state.blend_srgb == sfactorRGB &&
         tl.desired_state.blend_drgb == dfactorRGB && tl.desired_state.blend_sa == sfactorAlpha &&
         tl.desired_state.blend_da == dfactorAlpha) {
@@ -3256,8 +3135,8 @@ static void SetInlineCap(GLenum cap, int8_t val) {
         tl.desired_state.caps[idx] = val;
         if (!tl.batch_active) {
             tl.gl_state.caps[idx] = val;
-            if (val == 1) glEnable(cap);
-            else glDisable(cap);
+            if (val == 1) real_glEnable(cap);
+            else real_glDisable(cap);
             return;
         }
         if (tl.gl_state.caps[idx] == val) {
@@ -3276,22 +3155,22 @@ static void SetInlineCap(GLenum cap, int8_t val) {
     }
     FlushBatch(FlushReason::StateChange);
     tl.extra_caps[cap] = want;
-    if (want) glEnable(cap);
-    else glDisable(cap);
+    if (want) real_glEnable(cap);
+    else real_glDisable(cap);
 }
 
-static void my_glEnable(GLenum cap) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glEnable(GLenum cap) {
+    dst::host::EnsureInit();
     SetInlineCap(cap, 1);
 }
 
-static void my_glDisable(GLenum cap) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDisable(GLenum cap) {
+    dst::host::EnsureInit();
     SetInlineCap(cap, 0);
 }
 
-static void my_glDepthMask(GLboolean flag) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDepthMask(GLboolean flag) {
+    dst::host::EnsureInit();
     if (tl.desired_state.has_depth_mask && tl.desired_state.depth_mask == flag) {
         tl.stats.suppressed_gl_calls++;
         return;
@@ -3302,7 +3181,7 @@ static void my_glDepthMask(GLboolean flag) {
     if (!tl.batch_active) {
         tl.gl_state.has_depth_mask = true;
         tl.gl_state.depth_mask = flag;
-        glDepthMask(flag);
+        real_glDepthMask(flag);
         return;
     }
 
@@ -3313,8 +3192,8 @@ static void my_glDepthMask(GLboolean flag) {
     }
 }
 
-static void my_glDepthFunc(GLenum func) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDepthFunc(GLenum func) {
+    dst::host::EnsureInit();
     if (tl.desired_state.has_depth_func && tl.desired_state.depth_func == func) {
         tl.stats.suppressed_gl_calls++;
         return;
@@ -3325,7 +3204,7 @@ static void my_glDepthFunc(GLenum func) {
     if (!tl.batch_active) {
         tl.gl_state.has_depth_func = true;
         tl.gl_state.depth_func = func;
-        glDepthFunc(func);
+        real_glDepthFunc(func);
         return;
     }
 
@@ -3336,8 +3215,8 @@ static void my_glDepthFunc(GLenum func) {
     }
 }
 
-static void my_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    dst::host::EnsureInit();
     if (tl.desired_state.has_color_mask && tl.desired_state.cm_r == r &&
         tl.desired_state.cm_g == g && tl.desired_state.cm_b == b &&
         tl.desired_state.cm_a == a) {
@@ -3356,7 +3235,7 @@ static void my_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
         tl.gl_state.cm_g = g;
         tl.gl_state.cm_b = b;
         tl.gl_state.cm_a = a;
-        glColorMask(r, g, b, a);
+        real_glColorMask(r, g, b, a);
         return;
     }
 
@@ -3369,196 +3248,54 @@ static void my_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
     else tl.deferred_state_mask |= ST_COLOR_MASK;
 }
 
-static void my_glClear(GLbitfield mask) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glClear(GLbitfield mask) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
-    glClear(mask);
+    real_glClear(mask);
 }
 
-static void my_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
-    glScissor(x, y, width, height);
+    real_glScissor(x, y, width, height);
 }
 
-static void my_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
-    glViewport(x, y, width, height);
+    real_glViewport(x, y, width, height);
 }
 
-static void my_glBindFramebuffer(GLenum target, GLuint framebuffer) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glBindFramebuffer(GLenum target, GLuint framebuffer) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
     if (real_glBindFramebuffer) real_glBindFramebuffer(target, framebuffer);
 }
 
-static void my_glFinish(void) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glFinish(void) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
-    glFinish();
+    real_glFinish();
 }
 
-static void my_glFlush(void) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glFlush(void) {
+    dst::host::EnsureInit();
     FlushBatch(FlushReason::StateChange);
-    glFlush();
+    real_glFlush();
 }
 
-static IMP orig_NSOpenGL_flushBuffer = nullptr;
-static void swizzled_NSOpenGL_flushBuffer(id self, SEL _cmd) {
-    OnEndOfFrame();
-    if (orig_NSOpenGL_flushBuffer) {
-        reinterpret_cast<void (*)(id, SEL)>(orig_NSOpenGL_flushBuffer)(self, _cmd);
-    }
-}
-
-static void InstallFlushBufferHook() {
-    Class cls = objc_getClass("NSOpenGLContext");
-    if (!cls) return;
-    SEL sel = sel_registerName("flushBuffer");
-    Method m = class_getInstanceMethod(cls, sel);
-    if (m) {
-        orig_NSOpenGL_flushBuffer = method_setImplementation(m, reinterpret_cast<IMP>(swizzled_NSOpenGL_flushBuffer));
-        LogMsg("[DSTBatch] Hooked -[NSOpenGLContext flushBuffer]");
-    }
-}
-
-static void my_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {
+    dst::host::EnsureInit();
     if (!TryBatchDraw(true, mode, 0, count, type, indices)) {
-        glDrawElements(mode, count, type, indices);
+        real_glDrawElements(mode, count, type, indices);
     }
 }
 
-static void my_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    EnsureInit();
+void DST_GL_APIENTRY Hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    dst::host::EnsureInit();
     if (!TryBatchDraw(false, mode, first, count, 0, nullptr)) {
-        glDrawArrays(mode, first, count);
+        real_glDrawArrays(mode, first, count);
     }
 }
 
-// -----------------------------------------------------------------------------
-// dlsym Interception
-// -----------------------------------------------------------------------------
-
-static void* my_dlsym(void* handle, const char* symbol) {
-    EnsureInit();
-    if (!symbol) return real_dlsym(handle, symbol);
-
-    struct HookEntry { const char* name; void* fn; };
-    static const HookEntry kHooks[] = {
-        { "glActiveTexture", (void*)&my_glActiveTexture },
-        { "glActiveTextureARB", (void*)&my_glActiveTexture },
-        { "glBindTexture", (void*)&my_glBindTexture },
-        { "glDeleteTextures", (void*)&my_glDeleteTextures },
-        { "glTexImage2D", (void*)&my_glTexImage2D },
-        { "glTexSubImage2D", (void*)&my_glTexSubImage2D },
-        { "glCompressedTexImage2D", (void*)&my_glCompressedTexImage2D },
-        { "glCompressedTexImage2DARB", (void*)&my_glCompressedTexImage2D },
-        { "glCompressedTexSubImage2D", (void*)&my_glCompressedTexSubImage2D },
-        { "glCompressedTexSubImage2DARB", (void*)&my_glCompressedTexSubImage2D },
-        { "glCreateShader", (void*)&my_glCreateShader },
-        { "glCreateShaderObjectARB", (void*)&my_glCreateShader },
-        { "glShaderSource", (void*)&my_glShaderSource },
-        { "glShaderSourceARB", (void*)&my_glShaderSource },
-        { "glDeleteShader", (void*)&my_glDeleteShader },
-        { "glCreateProgram", (void*)&my_glCreateProgram },
-        { "glCreateProgramObjectARB", (void*)&my_glCreateProgram },
-        { "glAttachShader", (void*)&my_glAttachShader },
-        { "glAttachObjectARB", (void*)&my_glAttachShader },
-        { "glLinkProgram", (void*)&my_glLinkProgram },
-        { "glLinkProgramARB", (void*)&my_glLinkProgram },
-        { "glDeleteProgram", (void*)&my_glDeleteProgram },
-        { "glUseProgram", (void*)&my_glUseProgram },
-        { "glUseProgramObjectARB", (void*)&my_glUseProgram },
-        { "glGetUniformLocation", (void*)&my_glGetUniformLocation },
-        { "glGetUniformLocationARB", (void*)&my_glGetUniformLocation },
-        { "glGetAttribLocation", (void*)&my_glGetAttribLocation },
-        { "glGetAttribLocationARB", (void*)&my_glGetAttribLocation },
-        { "glUniform1i", (void*)&my_glUniform1i },
-        { "glUniform1iARB", (void*)&my_glUniform1i },
-        { "glUniform1iv", (void*)&my_glUniform1iv },
-        { "glUniform1ivARB", (void*)&my_glUniform1iv },
-        { "glUniform1f", (void*)&my_glUniform1f },
-        { "glUniform1fARB", (void*)&my_glUniform1f },
-        { "glUniform1fv", (void*)&my_glUniform1fv },
-        { "glUniform1fvARB", (void*)&my_glUniform1fv },
-        { "glUniform2fv", (void*)&my_glUniform2fv },
-        { "glUniform2fvARB", (void*)&my_glUniform2fv },
-        { "glUniform3f", (void*)&my_glUniform3f },
-        { "glUniform3fARB", (void*)&my_glUniform3f },
-        { "glUniform3fv", (void*)&my_glUniform3fv },
-        { "glUniform3fvARB", (void*)&my_glUniform3fv },
-        { "glUniform4f", (void*)&my_glUniform4f },
-        { "glUniform4fARB", (void*)&my_glUniform4f },
-        { "glUniform4fv", (void*)&my_glUniform4fv },
-        { "glUniform4fvARB", (void*)&my_glUniform4fv },
-        { "glUniformMatrix4fv", (void*)&my_glUniformMatrix4fv },
-        { "glUniformMatrix4fvARB", (void*)&my_glUniformMatrix4fv },
-        { "glBindBuffer", (void*)&my_glBindBuffer },
-        { "glBindBufferARB", (void*)&my_glBindBuffer },
-        { "glBufferData", (void*)&my_glBufferData },
-        { "glBufferDataARB", (void*)&my_glBufferData },
-        { "glBufferSubData", (void*)&my_glBufferSubData },
-        { "glBufferSubDataARB", (void*)&my_glBufferSubData },
-        { "glMapBuffer", (void*)&my_glMapBuffer },
-        { "glMapBufferARB", (void*)&my_glMapBuffer },
-        { "glUnmapBuffer", (void*)&my_glUnmapBuffer },
-        { "glUnmapBufferARB", (void*)&my_glUnmapBuffer },
-        { "glDeleteBuffers", (void*)&my_glDeleteBuffers },
-        { "glDeleteBuffersARB", (void*)&my_glDeleteBuffers },
-        { "glBindVertexArray", (void*)&my_glBindVertexArray },
-        { "glBindVertexArrayAPPLE", (void*)&my_glBindVertexArray },
-        { "glVertexAttribPointer", (void*)&my_glVertexAttribPointer },
-        { "glVertexAttribPointerARB", (void*)&my_glVertexAttribPointer },
-        { "glEnableVertexAttribArray", (void*)&my_glEnableVertexAttribArray },
-        { "glEnableVertexAttribArrayARB", (void*)&my_glEnableVertexAttribArray },
-        { "glDisableVertexAttribArray", (void*)&my_glDisableVertexAttribArray },
-        { "glDisableVertexAttribArrayARB", (void*)&my_glDisableVertexAttribArray },
-        { "glBlendFunc", (void*)&my_glBlendFunc },
-        { "glBlendFuncSeparate", (void*)&my_glBlendFuncSeparate },
-        { "glBlendFuncSeparateEXT", (void*)&my_glBlendFuncSeparate },
-        { "glEnable", (void*)&my_glEnable },
-        { "glDisable", (void*)&my_glDisable },
-        { "glDepthMask", (void*)&my_glDepthMask },
-        { "glDepthFunc", (void*)&my_glDepthFunc },
-        { "glColorMask", (void*)&my_glColorMask },
-        { "glClear", (void*)&my_glClear },
-        { "glScissor", (void*)&my_glScissor },
-        { "glViewport", (void*)&my_glViewport },
-        { "glBindFramebuffer", (void*)&my_glBindFramebuffer },
-        { "glBindFramebufferEXT", (void*)&my_glBindFramebuffer },
-        { "glFinish", (void*)&my_glFinish },
-        { "glFlush", (void*)&my_glFlush },
-        { "glDrawElements", (void*)&my_glDrawElements },
-        { "glDrawArrays", (void*)&my_glDrawArrays },
-    };
-
-    for (const auto& h : kHooks) {
-        if (strcmp(symbol, h.name) == 0) {
-            return h.fn;
-        }
-    }
-    return real_dlsym(handle, symbol);
-}
-
-DYLD_INTERPOSE(my_dlsym, dlsym)
-DYLD_INTERPOSE(my_glDrawElements, glDrawElements)
-DYLD_INTERPOSE(my_glDrawArrays, glDrawArrays)
-DYLD_INTERPOSE(my_glBindTexture, glBindTexture)
-DYLD_INTERPOSE(my_glDeleteTextures, glDeleteTextures)
-DYLD_INTERPOSE(my_glTexImage2D, glTexImage2D)
-DYLD_INTERPOSE(my_glBlendFunc, glBlendFunc)
-DYLD_INTERPOSE(my_glEnable, glEnable)
-DYLD_INTERPOSE(my_glDisable, glDisable)
-DYLD_INTERPOSE(my_glDepthMask, glDepthMask)
-DYLD_INTERPOSE(my_glDepthFunc, glDepthFunc)
-DYLD_INTERPOSE(my_glColorMask, glColorMask)
-DYLD_INTERPOSE(my_glClear, glClear)
-DYLD_INTERPOSE(my_glScissor, glScissor)
-DYLD_INTERPOSE(my_glViewport, glViewport)
-DYLD_INTERPOSE(my_glFinish, glFinish)
-DYLD_INTERPOSE(my_glFlush, glFlush)
-
-} // namespace
+} // namespace dst::batch

@@ -1,0 +1,180 @@
+name: Build & Verify Native Batcher
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows (${{ matrix.name }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: win64
+            arch: x64
+            subdir: bin64
+          - name: win32
+            arch: Win32
+            subdir: bin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Configure CMake
+        run: cmake -B build -A ${{ matrix.arch }}
+
+      - name: Build Release
+        run: cmake --build build --config Release
+
+      - name: Run unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify opengl32.dll and dst_anim_interp.dll exports and dependencies
+        shell: pwsh
+        run: |
+          $dll = "build/Release/opengl32.dll"
+          $animDll = "build/Release/dst_anim_interp.dll"
+          if (-not (Test-Path $dll)) {
+            throw "Missing built DLL: $dll"
+          }
+          if (-not (Test-Path $animDll)) {
+            throw "Missing built sidecar DLL: $animDll"
+          }
+
+          $exportsOut = & dumpbin /EXPORTS $dll
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed on $dll" }
+
+          $exportedNames = @()
+          foreach ($line in $exportsOut) {
+            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') {
+              $exportedNames += $matches[1]
+            }
+          }
+
+          Write-Host "Exported symbols count (opengl32.dll): $($exportedNames.Count)"
+          if ($exportedNames.Count -ne 361) {
+            throw "Expected 361 exports in $dll, got $($exportedNames.Count)"
+          }
+
+          $decorated = $exportedNames | Where-Object { $_ -match '@' }
+          if ($decorated.Count -gt 0) {
+            throw "Found decorated export names: $($decorated -join ', ')"
+          }
+
+          $required = @(
+            'glDrawElements', 'glBindTexture', 'glTexSubImage2D', 'glGetString',
+            'wglGetProcAddress', 'wglMakeCurrent', 'wglSwapBuffers', 'wglDeleteContext'
+          )
+          foreach ($sym in $required) {
+            if ($exportedNames -notcontains $sym) {
+              throw "Missing required export: $sym"
+            }
+          }
+
+          $animExportsOut = & dumpbin /EXPORTS $animDll
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed on $animDll" }
+          $animExports = @()
+          foreach ($line in $animExportsOut) {
+            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') {
+              $animExports += $matches[1]
+            }
+          }
+          foreach ($sym in @('dst_plugin_init', 'dst_plugin_on_end_of_frame')) {
+            if ($animExports -notcontains $sym) {
+              throw "Missing required sidecar export in ${animDll}: $sym"
+            }
+          }
+
+          $forbidden = @('opengl32.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')
+          foreach ($target in @($dll, $animDll)) {
+            $depsOut = & dumpbin /DEPENDENTS $target
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /DEPENDENTS failed on $target" }
+            $deps = @()
+            foreach ($line in $depsOut) {
+              if ($line -match '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') {
+                $deps += $matches[1]
+              }
+            }
+            Write-Host "$target dependencies: $($deps -join ', ')"
+            foreach ($dep in $deps) {
+              if ($forbidden -contains $dep.ToLowerInvariant()) {
+                throw "Forbidden dependency in ${target}: $dep"
+              }
+            }
+          }
+
+      - name: Stage artifact
+        shell: pwsh
+        run: |
+          $dest = "artifact/${{ matrix.subdir }}"
+          $optDest = "artifact/optional_anim_interp/${{ matrix.subdir }}"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          New-Item -ItemType Directory -Force -Path $optDest | Out-Null
+          Copy-Item "build/Release/opengl32.dll" "$dest/opengl32.dll"
+          Copy-Item "build/Release/dst_anim_interp.dll" "$optDest/dst_anim_interp.dll"
+          Copy-Item "README.md" "artifact/README.md"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-batch-windows-${{ matrix.name }}
+          path: artifact/
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (x86_64)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Release
+        run: cmake --build build
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify dylib arch, sidecar exports, and __interpose section
+        run: |
+          file build/libdst_batch.dylib
+          file build/libdst_batch.dylib | grep -q "x86_64"
+          otool -l build/libdst_batch.dylib | grep -A3 __interpose
+          otool -l build/libdst_batch.dylib | grep -A3 __interpose | grep -q "0x0000000000000120"
+
+          file build/libdst_anim_interp.dylib
+          file build/libdst_anim_interp.dylib | grep -q "x86_64"
+          nm -gU build/libdst_anim_interp.dylib | grep -q "_dst_plugin_init"
+          nm -gU build/libdst_anim_interp.dylib | grep -q "_dst_plugin_on_end_of_frame"
+
+      - name: Stage artifact
+        run: |
+          mkdir -p artifact artifact/optional_anim_interp
+          cp build/libdst_batch.dylib artifact/libdst_batch.dylib
+          cp build/libdst_anim_interp.dylib artifact/optional_anim_interp/libdst_anim_interp.dylib
+          cp platform/macos/launch_dst.sh artifact/launch_dst.sh
+          cp README.md artifact/README.md
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-batch-macos-x86_64
+          path: artifact/
+          if-no-files-found: error

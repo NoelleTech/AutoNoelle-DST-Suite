@@ -1,3 +1,7 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -5,6 +9,21 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#define DST_POPEN _popen
+#define DST_PCLOSE _pclose
+#else
+#define DST_POPEN popen
+#define DST_PCLOSE pclose
+#endif
+
+static bool FileExists(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
 
 struct AtlasMipSig {
     int width;
@@ -64,7 +83,11 @@ static void Mat4Mul(const float* a, const float* b, float* out) {
 
 static std::vector<uint8_t> ReadZipEntry(const char* zip_path, const char* entry) {
     std::string cmd = std::string("unzip -p \"") + zip_path + "\" \"" + entry + "\"";
-    FILE* fp = popen(cmd.c_str(), "r");
+#ifdef _WIN32
+    FILE* fp = DST_POPEN(cmd.c_str(), "rb");
+#else
+    FILE* fp = DST_POPEN(cmd.c_str(), "r");
+#endif
     assert(fp != nullptr);
     std::vector<uint8_t> out;
     uint8_t buf[16384];
@@ -72,7 +95,7 @@ static std::vector<uint8_t> ReadZipEntry(const char* zip_path, const char* entry
     while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
         out.insert(out.end(), buf, buf + n);
     }
-    int rc = pclose(fp);
+    int rc = DST_PCLOSE(fp);
     assert(rc == 0);
     return out;
 }
@@ -117,10 +140,14 @@ static int VerifyKtexMips(const std::vector<uint8_t>& ktex) {
 int main() {
     // 1. Verify all 14 pig_build.zip KTEX mip hashes
     const char* zip_path = "/Volumes/Z/SteamLibrary/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data/anim/pig_build.zip";
-    int m0 = VerifyKtexMips(ReadZipEntry(zip_path, "atlas-0.tex"));
-    int m1 = VerifyKtexMips(ReadZipEntry(zip_path, "atlas-1.tex"));
-    assert(m0 == 8 && m1 == 6);
-    printf("[PASS] KTEX pig_build.zip mip hashes verified (%d + %d = %d mips)\n", m0, m1, m0 + m1);
+    if (!FileExists(zip_path)) {
+        printf("[SKIP] KTEX pig_build.zip mip hashes (local DST asset not present)\n");
+    } else {
+        int m0 = VerifyKtexMips(ReadZipEntry(zip_path, "atlas-0.tex"));
+        int m1 = VerifyKtexMips(ReadZipEntry(zip_path, "atlas-1.tex"));
+        assert(m0 == 8 && m1 == 6);
+        printf("[PASS] KTEX pig_build.zip mip hashes verified (%d + %d = %d mips)\n", m0, m1, m0 + m1);
+    }
 
     // 2. Verify column-major MatrixP * MatrixV and non-skinned MatrixW * (x,y,0,1)
     float P[16] = {
@@ -246,17 +273,20 @@ int main() {
     };
 
     const char* shaders_zip = "/Volumes/Z/SteamLibrary/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data/databundles/shaders.zip";
-    auto extract_ps = [&](const char* ksh_entry, const char* marker) -> std::string {
-        auto raw = ReadZipEntry(shaders_zip, ksh_entry);
-        std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
-        size_t m = s.find(marker);
-        assert(m != std::string::npos);
-        size_t gles = s.find("#if defined( GL_ES )", m);
-        assert(gles != std::string::npos);
-        return s.substr(gles);
-    };
+    if (!FileExists(shaders_zip)) {
+        (void)rewrite_fs;
+        printf("[SKIP] Multi-texture shader rewriter on real shaders.zip (local DST asset not present)\n");
+    } else {
+        auto extract_ps = [&](const char* ksh_entry, const char* marker) -> std::string {
+            auto raw = ReadZipEntry(shaders_zip, ksh_entry);
+            std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
+            size_t m = s.find(marker);
+            assert(m != std::string::npos);
+            size_t gles = s.find("#if defined( GL_ES )", m);
+            assert(gles != std::string::npos);
+            return s.substr(gles);
+        };
 
-    {
         std::string anim_ps = extract_ps("shaders/anim.ksh", "anim.ps");
         std::string out_ps;
         assert(rewrite_fs(anim_ps, 10, out_ps));
@@ -787,56 +817,61 @@ int main() {
         };
 
         const char* shaders_zip = "/Volumes/Z/SteamLibrary/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data/databundles/shaders.zip";
-        auto extract_ps = [&](const char* ksh_entry, const char* marker) -> std::string {
-            auto raw = ReadZipEntry(shaders_zip, ksh_entry);
-            std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
-            size_t m = s.find(marker);
-            assert(m != std::string::npos);
-            size_t gles = s.find("#if defined( GL_ES )", m);
-            assert(gles != std::string::npos);
-            return s.substr(gles);
-        };
+        if (!FileExists(shaders_zip)) {
+            (void)rewrite_v3w2;
+            printf("[SKIP] 14-slot texture + 16-slot material shader rewriter (local DST asset not present)\n");
+        } else {
+            auto extract_ps = [&](const char* ksh_entry, const char* marker) -> std::string {
+                auto raw = ReadZipEntry(shaders_zip, ksh_entry);
+                std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
+                size_t m = s.find(marker);
+                assert(m != std::string::npos);
+                size_t gles = s.find("#if defined( GL_ES )", m);
+                assert(gles != std::string::npos);
+                return s.substr(gles);
+            };
 
-        std::string anim_ps = extract_ps("shaders/anim.ksh", "anim.ps");
-        std::string out_anim;
-        assert(rewrite_v3w2(anim_ps, 14, 16, out_anim));
-        assert(out_anim.find("BATCH_TEX0") != std::string::npos);
-        assert(out_anim.find("BATCH_TEX13") != std::string::npos);
-        assert(out_anim.find("BATCH_LIGHTMAP_TEX") != std::string::npos);
-        assert(out_anim.find("BATCH_OCEAN_TEX") != std::string::npos);
-        assert(out_anim.find("BATCH_PARAMS[16]") != std::string::npos);
-        assert(out_anim.find("BATCH_COLOUR_XFORM[16]") != std::string::npos);
-        assert(out_anim.find("varying float PS_MAT_IDX;") != std::string::npos);
-        assert(out_anim.find("// uniform sampler2D SAMPLER[") != std::string::npos);
-        // Compound uniform names must remain intact
-        assert(out_anim.find("uniform vec4 TIMEPARAMS;") != std::string::npos);
-        assert(out_anim.find("uniform vec3 FLOAT_PARAMS;") != std::string::npos);
-        assert(out_anim.find("uniform vec4 OCEAN_BLEND_PARAMS;") != std::string::npos);
-        assert(out_anim.find("uniform vec4 HAUNTPARAMS;") != std::string::npos);
-        // No active SAMPLER[...] or bare PARAMS / COLOUR_XFORM inside main()
-        size_t amp = out_anim.find("void main(");
-        assert(amp != std::string::npos);
-        std::string anim_body = out_anim.substr(amp);
-        assert(anim_body.find("SAMPLER[") == std::string::npos);
-        assert(anim_body.find(" COLOUR_XFORM") == std::string::npos);
-        assert(anim_body.find(" PARAMS") == std::string::npos);
-        assert(anim_body.find("_dst_params.x") == std::string::npos); // macro expands #define ALPHA_TEST _dst_params.x
-        assert(out_anim.find("#define ALPHA_TEST _dst_params.x") != std::string::npos);
-        assert(out_anim.find("#define LIGHT_OVERRIDE _dst_params.y") != std::string::npos);
-        assert(out_anim.find("#define BLOOM_TOGGLE _dst_params.z") != std::string::npos);
-        assert(out_anim.find("uniform sampler2D BATCH_LIGHTMAP_TEX;") < out_anim.find("CalculateLightingContribution"));
-        assert(out_anim.find("uniform sampler2D BATCH_OCEAN_TEX;") < out_anim.find("void main("));
-        assert(out_anim.find("colour.rgba * BATCH_COLOUR_XFORM[_dst_mi]") != std::string::npos);
-        assert(out_anim.find("mat4 _dst_cxform") == std::string::npos);
+            std::string anim_ps = extract_ps("shaders/anim.ksh", "anim.ps");
+            std::string out_anim;
+            assert(rewrite_v3w2(anim_ps, 14, 16, out_anim));
+            assert(out_anim.find("BATCH_TEX0") != std::string::npos);
+            assert(out_anim.find("BATCH_TEX13") != std::string::npos);
+            assert(out_anim.find("BATCH_LIGHTMAP_TEX") != std::string::npos);
+            assert(out_anim.find("BATCH_OCEAN_TEX") != std::string::npos);
+            assert(out_anim.find("BATCH_PARAMS[16]") != std::string::npos);
+            assert(out_anim.find("BATCH_COLOUR_XFORM[16]") != std::string::npos);
+            assert(out_anim.find("varying float PS_MAT_IDX;") != std::string::npos);
+            assert(out_anim.find("// uniform sampler2D SAMPLER[") != std::string::npos);
+            // Compound uniform names must remain intact
+            assert(out_anim.find("uniform vec4 TIMEPARAMS;") != std::string::npos);
+            assert(out_anim.find("uniform vec3 FLOAT_PARAMS;") != std::string::npos);
+            assert(out_anim.find("uniform vec4 OCEAN_BLEND_PARAMS;") != std::string::npos);
+            assert(out_anim.find("uniform vec4 HAUNTPARAMS;") != std::string::npos);
+            // No active SAMPLER[...] or bare PARAMS / COLOUR_XFORM inside main()
+            size_t amp = out_anim.find("void main(");
+            assert(amp != std::string::npos);
+            std::string anim_body = out_anim.substr(amp);
+            assert(anim_body.find("SAMPLER[") == std::string::npos);
+            assert(anim_body.find(" COLOUR_XFORM") == std::string::npos);
+            assert(anim_body.find(" PARAMS") == std::string::npos);
+            assert(anim_body.find("_dst_params.x") == std::string::npos); // macro expands #define ALPHA_TEST _dst_params.x
+            assert(out_anim.find("#define ALPHA_TEST _dst_params.x") != std::string::npos);
+            assert(out_anim.find("#define LIGHT_OVERRIDE _dst_params.y") != std::string::npos);
+            assert(out_anim.find("#define BLOOM_TOGGLE _dst_params.z") != std::string::npos);
+            assert(out_anim.find("uniform sampler2D BATCH_LIGHTMAP_TEX;") < out_anim.find("CalculateLightingContribution"));
+            assert(out_anim.find("uniform sampler2D BATCH_OCEAN_TEX;") < out_anim.find("void main("));
+            assert(out_anim.find("colour.rgba * BATCH_COLOUR_XFORM[_dst_mi]") != std::string::npos);
+            assert(out_anim.find("mat4 _dst_cxform") == std::string::npos);
 
-        std::string bloom_ps = extract_ps("shaders/anim_bloom.ksh", "anim_bloom.ps");
-        std::string out_bloom;
-        assert(rewrite_v3w2(bloom_ps, 14, 0, out_bloom));
-        assert(out_bloom.find("BATCH_TEX0") != std::string::npos);
-        assert(out_bloom.find("BATCH_TEX13") != std::string::npos);
-        assert(out_bloom.find("// uniform sampler2D SAMPLER[") != std::string::npos);
-        assert(out_bloom.substr(out_bloom.find("void main(")).find("SAMPLER[") == std::string::npos);
-        printf("[PASS] 14-slot texture + 16-slot material shader rewriter verified on anim.ps & anim_bloom.ps\n");
+            std::string bloom_ps = extract_ps("shaders/anim_bloom.ksh", "anim_bloom.ps");
+            std::string out_bloom;
+            assert(rewrite_v3w2(bloom_ps, 14, 0, out_bloom));
+            assert(out_bloom.find("BATCH_TEX0") != std::string::npos);
+            assert(out_bloom.find("BATCH_TEX13") != std::string::npos);
+            assert(out_bloom.find("// uniform sampler2D SAMPLER[") != std::string::npos);
+            assert(out_bloom.substr(out_bloom.find("void main(")).find("SAMPLER[") == std::string::npos);
+            printf("[PASS] 14-slot texture + 16-slot material shader rewriter verified on anim.ps & anim_bloom.ps\n");
+        }
     }
 
     // 12. Verify 14-slot texture unit mapping & SAMPLER[3]/[4] collision cap

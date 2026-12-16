@@ -903,19 +903,22 @@ AddPrefabPostInit("forest", function(inst)
             NeutralizeComponent(inst, inst.components[comp_name])
         end
 
-        local auto_triggered = false
+        local hint_shown = false
         inst:ListenForEvent("playeractivated", function()
-            if auto_triggered then
+            if hint_shown then
                 return
             end
-            auto_triggered = true
-            if GetModConfigData("auto_bench") ~= false then
-                inst:DoTaskInTime(3, function()
-                    if GLOBAL.ThePlayer ~= nil and GLOBAL.c_bench_auto ~= nil then
-                        GLOBAL.c_bench_auto()
+            hint_shown = true
+            inst:DoTaskInTime(1, function()
+                if GLOBAL.ThePlayer ~= nil then
+                    print("[RenderBench] Ready: press F8 to start benchmark, F9 to stop immediately.")
+                    if GLOBAL.TheNet ~= nil and GLOBAL.TheNet.Announce ~= nil then
+                        GLOBAL.pcall(function()
+                            GLOBAL.TheNet:Announce("[RenderBench] 测试场景已就绪：按 F8 启动采样，按 F9 立即终止。")
+                        end)
                     end
-                end)
-            end
+                end
+            end)
         end)
     end
 
@@ -1246,13 +1249,11 @@ local function BenchCaptureOriginals()
         if BenchRunner.orig_maxdist == nil then
             BenchRunner.orig_maxdist = cam.maxdist or 50
         end
-        if BenchRunner.orig_distance == nil then
-            BenchRunner.orig_distance = cam:GetDistance() or 30
-        end
+        BenchRunner.orig_distance = cam:GetDistance() or 30
     end
 
     local player = GLOBAL.ThePlayer
-    if player ~= nil and player:IsValid() and BenchRunner.orig_pos == nil then
+    if player ~= nil and player:IsValid() then
         local x, y, z = player.Transform:GetWorldPosition()
         BenchRunner.orig_pos = { x = x, y = y, z = z }
     end
@@ -1725,6 +1726,12 @@ local function BenchEmitReport()
     fmt_delta("S2->S7 fastanim_off", "S2_creatures_interleaved", "S7_creatures_fastanim_off")
     fmt_delta("S2->S9 megabase_79tex", "S2_creatures_interleaved", "S9_megabase_interleaved")
 
+    -- Print short lines individually to avoid DST console BitmapFontRenderer MAX_NUM_CHARS assertion
+    for _, line in ipairs(lines) do
+        print(line)
+    end
+    print("[BENCH_REPORT_END]")
+
     if GLOBAL.json ~= nil and GLOBAL.json.encode ~= nil then
         local ok_json, encoded = GLOBAL.pcall(function()
             return GLOBAL.json.encode({
@@ -1747,7 +1754,6 @@ local function BenchEmitReport()
     table.insert(lines, "[BENCH_REPORT_END]")
 
     local report = table.concat(lines, "\n")
-    print(report)
 
     if GLOBAL.TheSim ~= nil and GLOBAL.TheSim.SetPersistentString ~= nil then
         GLOBAL.pcall(function()
@@ -1869,7 +1875,7 @@ GLOBAL.c_bench_auto = function()
         return
     end
     if BenchRunner.active then
-        print("[RenderBench] Benchmark already running. Use c_bench_stop() to cancel.")
+        print("[RenderBench] Benchmark already running. Press F9 or use c_bench_stop() to stop.")
         return
     end
 
@@ -1886,11 +1892,17 @@ GLOBAL.c_bench_stop = function()
         return
     end
     BenchRunner.active = false
+    BenchRunner.scenario_idx = 0
+    BenchRunner.phase = "warmup"
+    BenchRunner.phase_elapsed = 0
+    BenchRunner.samples_ms = {}
+    BenchRunner.sim_fps_sum = 0
+    BenchRunner.results = {}
     if GLOBAL.TheWorld ~= nil and GLOBAL.TheWorld:IsValid() then
         GLOBAL.TheWorld:StopWallUpdatingComponent(BenchRunner)
     end
     BenchRestoreAll()
-    BenchAnnounce("[RenderBench] 自动采集已手动停止并恢复状态。")
+    BenchAnnounce("[RenderBench] 采样已立即终止并恢复场景状态。")
 end
 
 AddSimPostInit(function()
@@ -1906,10 +1918,17 @@ AddSimPostInit(function()
             if GLOBAL.TheWorld == nil or GLOBAL.ThePlayer == nil then
                 return
             end
+            if not BenchRunner.active then
+                GLOBAL.c_bench_auto()
+            else
+                BenchAnnounce("[RenderBench] 采样已在运行中，按 F9 可立即终止。")
+            end
+        end)
+    end
+    if GLOBAL.TheInput ~= nil and GLOBAL.KEY_F9 ~= nil then
+        GLOBAL.TheInput:AddKeyDownHandler(GLOBAL.KEY_F9, function()
             if BenchRunner.active then
                 GLOBAL.c_bench_stop()
-            else
-                GLOBAL.c_bench_auto()
             end
         end)
     end

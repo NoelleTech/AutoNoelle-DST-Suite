@@ -1,6 +1,7 @@
-libdst_batch.dylib
-test_batch_math
-patch/libdst_batch.dylib
-patch/test_batch_math
+build/
+build_*/
 *.o
+*.dylib
+*.dll
+*.exe
 .DS_Store

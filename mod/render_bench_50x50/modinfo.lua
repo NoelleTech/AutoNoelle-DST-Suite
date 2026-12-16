@@ -1,5 +1,5 @@
 name = "Render & Batch Benchmark (50x50)"
-description = "50x50 flat turf test world with 100 buildings, 10x100 AI-disabled creatures, perpetual day, zero events, and rendering/batching inspection commands."
+description = "50x50 flat turf test world with 100 buildings, 10x100 AI-disabled creatures, perpetual day, zero events, and F8/F9 manual benchmark controls (F8 to start, F9 to stop immediately)."
 author = "Antigravity"
 version = "1.0.0"
 
@@ -36,16 +36,5 @@ configuration_options =
             { description = "4 Quadrants (4 Layers)", data = "multi" },
         },
         default = "single",
-    },
-    {
-        name = "auto_bench",
-        label = "Auto-Run Benchmark On Join",
-        hover = "Automatically runs the 9-scenario benchmark suite 3 seconds after joining.",
-        options =
-        {
-            { description = "Enabled", data = true },
-            { description = "Disabled (Manual F8)", data = false },
-        },
-        default = true,
     },
 }

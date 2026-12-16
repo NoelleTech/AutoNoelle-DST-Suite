@@ -595,33 +595,66 @@ int main() {
         printf("[PASS] batch_key_version invariance & bump semantics verified\n");
     }
 
-    // 10. Verify Ring VBO/IBO cursor advancement, frame-boundary orphan, and mid-frame overflow wrap
+    // 10. Verify per-program uniform delta sync (full on first flush, 0 on identical flush, partial on change, reset on relink)
     {
-        struct RingState {
-            size_t cap = 100;
-            size_t cursor = 0;
-            bool needs_orphan = true;
-            int orphans = 0;
-            size_t push(size_t n) {
-                if (needs_orphan || cursor + n > cap) {
-                    orphans++;
-                    cursor = 0;
-                    needs_orphan = false;
-                }
-                size_t off = cursor;
-                cursor += n;
-                return off;
-            }
-        } ring;
+        struct MockBatchKey {
+            float batch_pv[16] = {0};
+            float colour_xform[16] = {0};
+            float params[3] = {0};
+            int sampler3 = 3;
+        };
+        struct MockDeltaProg {
+            bool batch_uniforms_synced = false;
+            MockBatchKey last;
+            int total_uploads = 0;
+            int params_uploads = 0;
 
-        assert(ring.push(30) == 0 && ring.orphans == 1 && ring.cursor == 30);
-        assert(ring.push(50) == 30 && ring.orphans == 1 && ring.cursor == 80);
-        // Overflow 80 + 40 > 100 -> mid-frame orphan & wrap to 0
-        assert(ring.push(40) == 0 && ring.orphans == 2 && ring.cursor == 40);
-        // Frame boundary triggers orphan on first push of next frame
-        ring.needs_orphan = true;
-        assert(ring.push(10) == 0 && ring.orphans == 3 && ring.cursor == 10);
-        printf("[PASS] Ring VBO/IBO cursor, frame orphan, and wrap-around verified\n");
+            void sync(const MockBatchKey& cur) {
+                const bool force = !batch_uniforms_synced;
+                if (force || memcmp(last.batch_pv, cur.batch_pv, sizeof(cur.batch_pv)) != 0) {
+                    memcpy(last.batch_pv, cur.batch_pv, sizeof(cur.batch_pv));
+                    ++total_uploads;
+                }
+                if (force || last.sampler3 != cur.sampler3) {
+                    last.sampler3 = cur.sampler3;
+                    ++total_uploads;
+                }
+                if (force || memcmp(last.colour_xform, cur.colour_xform, sizeof(cur.colour_xform)) != 0) {
+                    memcpy(last.colour_xform, cur.colour_xform, sizeof(cur.colour_xform));
+                    ++total_uploads;
+                }
+                if (force || memcmp(last.params, cur.params, sizeof(cur.params)) != 0) {
+                    memcpy(last.params, cur.params, sizeof(cur.params));
+                    ++total_uploads;
+                    ++params_uploads;
+                }
+                batch_uniforms_synced = true;
+            }
+        } dp;
+
+        MockBatchKey k;
+        k.batch_pv[0] = 1.0f;
+        k.colour_xform[0] = 1.0f;
+        k.params[0] = 0.5f;
+
+        // First flush uploads all 4 uniforms
+        dp.sync(k);
+        assert(dp.total_uploads == 4 && dp.params_uploads == 1);
+
+        // Identical second flush uploads 0 uniforms
+        dp.sync(k);
+        assert(dp.total_uploads == 4 && dp.params_uploads == 1);
+
+        // Changing only params uploads only params
+        k.params[0] = 0.8f;
+        dp.sync(k);
+        assert(dp.total_uploads == 5 && dp.params_uploads == 2);
+
+        // Relink resets batch_uniforms_synced and forces full re-upload
+        dp.batch_uniforms_synced = false;
+        dp.sync(k);
+        assert(dp.total_uploads == 9 && dp.params_uploads == 3);
+        printf("[PASS] Per-program uniform delta sync & relink reset verified\n");
     }
     return 0;
 }

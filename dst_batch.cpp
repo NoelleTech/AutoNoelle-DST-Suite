@@ -143,7 +143,6 @@ static void (*real_glBindVertexArray)(GLuint) = nullptr;
 static void (*real_glGenVertexArrays)(GLsizei, GLuint*) = nullptr;
 static void (*real_glGenVertexArraysAPPLE)(GLsizei, GLuint*) = nullptr;
 static void (*real_glBindVertexArrayAPPLE)(GLuint) = nullptr;
-static void (*real_glDrawElementsBaseVertex)(GLenum, GLsizei, GLenum, const GLvoid*, GLint) = nullptr;
 static void (*real_glUseProgram)(GLuint) = nullptr;
 static GLuint (*real_glCreateShader)(GLenum) = nullptr;
 static void (*real_glShaderSource)(GLuint, GLsizei, const GLchar* const*, const GLint*) = nullptr;
@@ -211,7 +210,6 @@ static void EnsureInit() {
         ResolveGLSym(real_glGenVertexArrays, "glGenVertexArrays");
         ResolveGLSym(real_glGenVertexArraysAPPLE, "glGenVertexArraysAPPLE");
         ResolveGLSym(real_glBindVertexArrayAPPLE, "glBindVertexArrayAPPLE");
-        ResolveGLSym(real_glDrawElementsBaseVertex, "glDrawElementsBaseVertex");
         ResolveGLSym(real_glUseProgram, "glUseProgram", "glUseProgramObjectARB");
         ResolveGLSym(real_glCreateShader, "glCreateShader", "glCreateShaderObjectARB");
         ResolveGLSym(real_glShaderSource, "glShaderSource", "glShaderSourceARB");
@@ -1006,8 +1004,6 @@ struct RemapSlot {
 
 static constexpr size_t MAX_BATCH_VERTS = 65000;
 static constexpr size_t MAX_BATCH_INDICES = 195000;
-static constexpr size_t kRingVboVerts = 524288;
-static constexpr size_t kRingIboIndices = 1572864;
 
 struct ThreadGLState {
     bool active_tex_synced = false;
@@ -1068,14 +1064,8 @@ struct ThreadGLState {
     bool gl_res_initialized = false;
     GLuint batch_vao = 0;
     void (*batch_bind_vao_fn)(GLuint) = nullptr;
-    bool has_base_vertex = false;
     GLuint batch_vbo = 0;
     GLuint batch_ibo = 0;
-    size_t ring_vbo_cap_verts = 0;
-    size_t ring_vbo_cursor_verts = 0;
-    size_t ring_ibo_cap_indices = 0;
-    size_t ring_ibo_cursor_indices = 0;
-    bool ring_needs_orphan = true;
 
     FrameStats stats;
 
@@ -1150,10 +1140,7 @@ static void EnsureBatchGLResources() {
     if (tl.batch_ibo == 0) real_glGenBuffers(1, &tl.batch_ibo);
 
     const char* ver = reinterpret_cast<const char*>(glGetString(GL_VERSION));
-    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
     const bool is_gl2 = (ver != nullptr && ver[0] == '2');
-    tl.has_base_vertex = (real_glDrawElementsBaseVertex != nullptr) &&
-                         ((!is_gl2) || (ext != nullptr && strstr(ext, "GL_ARB_draw_elements_base_vertex") != nullptr));
 
     const char* vao_flavor = "none";
     auto try_create_vao = [&](void (*gen_fn)(GLsizei, GLuint*), void (*bind_fn)(GLuint), const char* flavor) -> bool {
@@ -1177,32 +1164,18 @@ static void EnsureBatchGLResources() {
         }
     }
 
-    tl.ring_vbo_cap_verts = kRingVboVerts;
-    tl.ring_vbo_cursor_verts = 0;
-    tl.ring_ibo_cap_indices = kRingIboIndices;
-    tl.ring_ibo_cursor_indices = 0;
-    tl.ring_needs_orphan = false;
-
     if (tl.batch_vao != 0) {
         tl.batch_bind_vao_fn(tl.batch_vao);
-    }
-
-    real_glBindBuffer(GL_ARRAY_BUFFER, tl.batch_vbo);
-    real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(tl.ring_vbo_cap_verts * sizeof(BatchVertex)), nullptr, GL_STREAM_DRAW);
-
-    if (tl.batch_vao != 0) {
+        real_glBindBuffer(GL_ARRAY_BUFFER, tl.batch_vbo);
         real_glEnableVertexAttribArray(0);
         real_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(0));
         real_glEnableVertexAttribArray(1);
         real_glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(sizeof(float) * 3));
+        real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
     }
 
-    real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
-    real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(tl.ring_ibo_cap_indices * sizeof(uint16_t)), nullptr, GL_STREAM_DRAW);
-
-    LogMsg("[DSTBatch] GL resources ready (GL_VERSION=%s, batch_vao=%u[%s], base_vertex=%d, ring_vbo=%zu verts, ring_ibo=%zu idx)",
-           ver ? ver : "null", tl.batch_vao, vao_flavor, tl.has_base_vertex ? 1 : 0,
-           tl.ring_vbo_cap_verts, tl.ring_ibo_cap_indices);
+    LogMsg("[DSTBatch] GL resources ready (GL_VERSION=%s, batch_vao=%u[%s], upload=stream_orphan)",
+           ver ? ver : "null", tl.batch_vao, vao_flavor);
 }
 
 static void FlushBatch(FlushReason reason) {
@@ -1237,37 +1210,12 @@ static void FlushBatch(FlushReason reason) {
         real_glBindVertexArray(0);
     }
 
-    // Upload batched vertices and indices into frame-linear ring VBO/IBO
+    // Upload exact batch size via GL_STREAM_DRAW (zero Copy-on-Write in Metal driver)
     real_glBindBuffer(GL_ARRAY_BUFFER, tl.batch_vbo);
-    if (tl.ring_vbo_cap_verts == 0) {
-        tl.ring_vbo_cap_verts = kRingVboVerts;
-        tl.ring_needs_orphan = true;
-    }
-    if (tl.ring_needs_orphan || tl.ring_vbo_cursor_verts + n_verts > tl.ring_vbo_cap_verts) {
-        real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(tl.ring_vbo_cap_verts * sizeof(BatchVertex)), nullptr, GL_STREAM_DRAW);
-        tl.ring_vbo_cursor_verts = 0;
-    }
-    const size_t vbo_vert_off = tl.ring_vbo_cursor_verts;
-    const size_t vbo_byte_off = vbo_vert_off * sizeof(BatchVertex);
-    real_glBufferSubData(GL_ARRAY_BUFFER, static_cast<GLintptr>(vbo_byte_off),
-                         static_cast<GLsizeiptr>(n_verts * sizeof(BatchVertex)), tl.verts.data());
-    tl.ring_vbo_cursor_verts += n_verts;
+    real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(n_verts * sizeof(BatchVertex)), tl.verts.data(), GL_STREAM_DRAW);
 
     real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
-    if (tl.ring_ibo_cap_indices == 0) {
-        tl.ring_ibo_cap_indices = kRingIboIndices;
-        tl.ring_needs_orphan = true;
-    }
-    if (tl.ring_needs_orphan || tl.ring_ibo_cursor_indices + n_idx > tl.ring_ibo_cap_indices) {
-        real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(tl.ring_ibo_cap_indices * sizeof(uint16_t)), nullptr, GL_STREAM_DRAW);
-        tl.ring_ibo_cursor_indices = 0;
-    }
-    const size_t ibo_idx_off = tl.ring_ibo_cursor_indices;
-    const size_t ibo_byte_off = ibo_idx_off * sizeof(uint16_t);
-    real_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(ibo_byte_off),
-                         static_cast<GLsizeiptr>(n_idx * sizeof(uint16_t)), tl.indices.data());
-    tl.ring_ibo_cursor_indices += n_idx;
-    tl.ring_needs_orphan = false;
+    real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(n_idx * sizeof(uint16_t)), tl.indices.data(), GL_STREAM_DRAW);
 
     real_glUseProgram(ps->batch_prog);
 
@@ -1389,20 +1337,13 @@ static void FlushBatch(FlushReason reason) {
     ps->batch_uniforms_synced = true;
 
     if (tl.batch_vao != 0) {
-        if (tl.has_base_vertex) {
-            real_glDrawElementsBaseVertex(GL_TRIANGLES, static_cast<GLsizei>(n_idx), GL_UNSIGNED_SHORT,
-                                          reinterpret_cast<const void*>(ibo_byte_off), static_cast<GLint>(vbo_vert_off));
-        } else {
-            real_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(vbo_byte_off));
-            real_glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(vbo_byte_off + sizeof(float) * 3));
-            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(ibo_byte_off));
-        }
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), GL_UNSIGNED_SHORT, nullptr);
     } else {
         real_glEnableVertexAttribArray(0);
-        real_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(vbo_byte_off));
+        real_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(0));
         real_glEnableVertexAttribArray(1);
-        real_glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(vbo_byte_off + sizeof(float) * 3));
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), GL_UNSIGNED_SHORT, reinterpret_cast<const void*>(ibo_byte_off));
+        real_glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(sizeof(float) * 3));
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), GL_UNSIGNED_SHORT, nullptr);
     }
 
     tl.stats.pig_batches_out++;
@@ -2125,7 +2066,6 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
 
 static void OnEndOfFrame() {
     FlushBatch(FlushReason::EndOfFrame);
-    tl.ring_needs_orphan = true;
     tl.stats.frames++;
     if (tl.stats.frames % 60 == 0) {
         RefreshModeFromEnvOrFile();

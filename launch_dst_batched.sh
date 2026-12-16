@@ -11,5 +11,6 @@ echo "[launch_dst_batched] DYLD_INSERT_LIBRARIES=$DYLIB"
 
 export DYLD_INSERT_LIBRARIES="$DYLIB"
 export DST_BATCH_MODE="$MODE"
+export SteamAppId="${SteamAppId:-322330}"
 
 exec "$APP_BIN"

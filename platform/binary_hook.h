@@ -18,6 +18,7 @@ struct ImageSection {
 
 bool GetMainTextSection(ImageSection& out);
 bool GetMainVtableSection(ImageSection& out);
+bool GetMainDataSection(ImageSection& out);
 
 // Scans `sec` for `pat`. Returns the matched address only if match count == 1;
 // otherwise returns nullptr.

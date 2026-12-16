@@ -948,6 +948,26 @@ static std::array<std::atomic<ShadowBuffer*>, kFastBufSlots> g_buf_table{};
 static std::mutex g_buf_mutex;
 static std::unordered_map<GLuint, ShadowBuffer*> g_extra_buffers;
 static std::vector<ShadowBuffer*> g_retired_buffers;
+static std::vector<ShadowBuffer*> g_retired_buffers_prev;
+
+static void DrainRetiredBuffers(bool drain_all) {
+    std::vector<ShadowBuffer*> to_delete;
+    {
+        std::lock_guard<std::mutex> lk(g_buf_mutex);
+        to_delete.swap(g_retired_buffers_prev);
+        if (drain_all) {
+            if (!g_retired_buffers.empty()) {
+                to_delete.insert(to_delete.end(), g_retired_buffers.begin(), g_retired_buffers.end());
+                g_retired_buffers.clear();
+            }
+        } else {
+            g_retired_buffers_prev.swap(g_retired_buffers);
+        }
+    }
+    for (ShadowBuffer* sb : to_delete) {
+        delete sb;
+    }
+}
 
 static ShadowBuffer* GetOrCreateShadowBuffer(GLuint id) {
     if (id == 0) return nullptr;
@@ -1144,6 +1164,8 @@ struct ThreadGLState {
     PFN_glBindVertexArray batch_bind_vao_fn = nullptr;
     GLuint batch_vbo = 0;
     GLuint batch_ibo = 0;
+    size_t batch_vbo_cap = 0;
+    size_t batch_ibo_cap = 0;
 
     FrameStats stats;
 
@@ -1309,8 +1331,13 @@ static void EnsureBatchGLResources() {
         real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
     }
 
-    LogMsg("[DSTBatch] GL resources ready (GL_VERSION=%s, batch_vao=%u[%s], upload=stream_orphan)",
-           ver ? ver : "null", tl.batch_vao, vao_flavor);
+#if defined(_WIN32)
+    constexpr const char* kUploadMode = "dynamic_subdata";
+#else
+    constexpr const char* kUploadMode = "stream_orphan";
+#endif
+    LogMsg("[DSTBatch] GL resources ready (GL_VERSION=%s, batch_vao=%u[%s], upload=%s)",
+           ver ? ver : "null", tl.batch_vao, vao_flavor, kUploadMode);
 }
 
 static void FlushBatch(FlushReason reason) {
@@ -1355,12 +1382,39 @@ static void FlushBatch(FlushReason reason) {
         real_glBindVertexArray(0);
     }
 
+#if defined(_WIN32)
+    // On Windows ANGLE (GLES2 -> D3D9), repeated glBufferData(GL_STREAM_DRAW) per batch causes
+    // severe driver/ANGLE buffer churn and memory growth. Use a grow-only GL_DYNAMIC_DRAW buffer
+    // updated in place via glBufferSubData.
+    const size_t vbytes = n_verts * sizeof(BatchVertex);
+    real_glBindBuffer(GL_ARRAY_BUFFER, tl.batch_vbo);
+    if (vbytes > tl.batch_vbo_cap) {
+        const size_t new_cap = std::min(
+            MAX_BATCH_VERTS * sizeof(BatchVertex),
+            std::max(vbytes, std::max<size_t>(tl.batch_vbo_cap * 2u, 256u * 1024u)));
+        real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(new_cap), nullptr, GL_DYNAMIC_DRAW);
+        tl.batch_vbo_cap = new_cap;
+    }
+    real_glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(vbytes), tl.verts.data());
+
+    const size_t ibytes = n_idx * sizeof(uint16_t);
+    real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
+    if (ibytes > tl.batch_ibo_cap) {
+        const size_t new_cap = std::min(
+            MAX_BATCH_INDICES * sizeof(uint16_t),
+            std::max(ibytes, std::max<size_t>(tl.batch_ibo_cap * 2u, 64u * 1024u)));
+        real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(new_cap), nullptr, GL_DYNAMIC_DRAW);
+        tl.batch_ibo_cap = new_cap;
+    }
+    real_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(ibytes), tl.indices.data());
+#else
     // Upload exact batch size via GL_STREAM_DRAW (zero Copy-on-Write in Metal driver)
     real_glBindBuffer(GL_ARRAY_BUFFER, tl.batch_vbo);
     real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(n_verts * sizeof(BatchVertex)), tl.verts.data(), GL_STREAM_DRAW);
 
     real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
     real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(n_idx * sizeof(uint16_t)), tl.indices.data(), GL_STREAM_DRAW);
+#endif
 
     real_glUseProgram(ps->batch_prog);
 
@@ -2353,6 +2407,9 @@ void OnContextReset() {
     tl.batch_bind_vao_fn = nullptr;
     tl.batch_vbo = 0;
     tl.batch_ibo = 0;
+    tl.batch_vbo_cap = 0;
+    tl.batch_ibo_cap = 0;
+    DrainRetiredBuffers(true);
 
     tl.active_tex_synced = false;
     tl.active_tex_unit = 0;
@@ -2384,6 +2441,7 @@ const char* GetCurrentModeName() {
 
 void OnEndOfFrame() {
     FlushBatch(FlushReason::EndOfFrame);
+    DrainRetiredBuffers(false);
     tl.stats.frames++;
     if (tl.stats.frames % 30 == 0) {
         RefreshModeFromEnvOrFile();

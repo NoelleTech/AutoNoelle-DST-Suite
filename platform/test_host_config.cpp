@@ -39,6 +39,21 @@ void TestToggleAndBatchTokens() {
     Check(!dst::config::ParseBatchModeToken("invalid", mode), "ParseBatchModeToken invalid");
     Check(!dst::config::ParseBatchModeToken("   ", mode), "ParseBatchModeToken blank");
 
+    int fps = -1;
+    Check(dst::config::ParseFpsLimitToken("0", fps) && fps == 0, "ParseFpsLimitToken 0");
+    Check(dst::config::ParseFpsLimitToken("  UNLIMITED \n", fps) && fps == 0, "ParseFpsLimitToken unlimited");
+    Check(dst::config::ParseFpsLimitToken("off", fps) && fps == 0, "ParseFpsLimitToken off");
+    Check(dst::config::ParseFpsLimitToken("60", fps) && fps == 60, "ParseFpsLimitToken 60");
+    Check(dst::config::ParseFpsLimitToken("120 # 120hz", fps) && fps == 120, "ParseFpsLimitToken 120 with note");
+    Check(dst::config::ParseFpsLimitToken("144", fps) && fps == 144, "ParseFpsLimitToken 144");
+    Check(dst::config::ParseFpsLimitToken("240", fps) && fps == 240, "ParseFpsLimitToken 240");
+    Check(dst::config::ParseFpsLimitToken("1000", fps) && fps == 1000, "ParseFpsLimitToken 1000");
+    Check(!dst::config::ParseFpsLimitToken("", fps), "ParseFpsLimitToken empty");
+    Check(!dst::config::ParseFpsLimitToken("-1", fps), "ParseFpsLimitToken negative");
+    Check(!dst::config::ParseFpsLimitToken("15", fps), "ParseFpsLimitToken below 30");
+    Check(!dst::config::ParseFpsLimitToken("1001", fps), "ParseFpsLimitToken above 1000");
+    Check(!dst::config::ParseFpsLimitToken("fast", fps), "ParseFpsLimitToken invalid");
+
     std::printf("[PASS] test_toggle_and_batch_tokens\n");
 }
 
@@ -65,6 +80,16 @@ void TestKleiPersistentJson() {
     Check(dst::config::ParseNativeSettingsJson(one_raw, data), "Parse partial numeric toggle json");
     Check(!data.has_batch_mode, "Partial json has_batch_mode == false");
     Check(data.has_anim_interp && data.anim_interp, "Partial json anim_interp == true");
+    Check(!data.has_fps_limit, "Partial json has_fps_limit == false");
+
+    const std::string fps_raw =
+        "KLEI     1 {\"batch_mode\":\"all\",\"anim_interp\":true,\"fps_limit\":144,\"updated_at\":1765913201}";
+    Check(dst::config::ParseNativeSettingsJson(fps_raw, data), "Parse KLEI json with fps_limit");
+    Check(data.has_fps_limit && data.fps_limit == 144, "KLEI fps_limit == 144");
+
+    const std::string fps_only_raw = "{\"fps_limit\":\"unlimited\"}";
+    Check(dst::config::ParseNativeSettingsJson(fps_only_raw, data), "Parse fps_limit-only json");
+    Check(data.has_fps_limit && data.fps_limit == 0, "fps_limit unlimited == 0");
 
     Check(!dst::config::ParseNativeSettingsJson("", data), "Reject empty json");
     Check(!dst::config::ParseNativeSettingsJson("not json at all", data), "Reject non-json");

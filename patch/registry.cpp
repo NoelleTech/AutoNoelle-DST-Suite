@@ -1,4 +1,5 @@
 #include "registry.h"
+#include "fps_unlock/fps_unlock_patch.h"
 #include "../platform/host.h"
 #include "../platform/sidecar_loader.h"
 
@@ -16,13 +17,18 @@ bool g_last_anim_requested = false;
 bool g_last_anim_loaded = false;
 bool g_last_anim_failed = false;
 std::string g_last_anim_reason;
+int g_last_fps_limit = -1;
+bool g_last_fps_active = false;
+std::string g_last_fps_reason;
 bool g_status_initialized = false;
 
 void SyncNativeStatus(bool force) {
     const char* batch_mode = dst::batch::GetCurrentModeName();
     const dst::sidecar::AnimInterpStatus anim = dst::sidecar::GetAnimInterpStatus();
+    const dst::fps::FpsUnlockStatus fps = dst::fps::GetStatus();
     const std::string mode_str = batch_mode ? batch_mode : "";
     const std::string reason_str = anim.reason ? anim.reason : "";
+    const std::string fps_reason_str = fps.reason ? fps.reason : "";
 
     const bool changed =
         !g_status_initialized ||
@@ -30,7 +36,10 @@ void SyncNativeStatus(bool force) {
         anim.requested != g_last_anim_requested ||
         anim.loaded != g_last_anim_loaded ||
         anim.failed != g_last_anim_failed ||
-        reason_str != g_last_anim_reason;
+        reason_str != g_last_anim_reason ||
+        fps.limit != g_last_fps_limit ||
+        fps.active != g_last_fps_active ||
+        fps_reason_str != g_last_fps_reason;
 
     if (!force && !changed) return;
 
@@ -40,9 +49,14 @@ void SyncNativeStatus(bool force) {
     g_last_anim_loaded = anim.loaded;
     g_last_anim_failed = anim.failed;
     g_last_anim_reason = reason_str;
+    g_last_fps_limit = fps.limit;
+    g_last_fps_active = fps.active;
+    g_last_fps_reason = fps_reason_str;
 
     dst::host::WriteNativeStatus(
-        batch_mode, anim.requested, anim.loaded, anim.failed, anim.reason);
+        batch_mode,
+        anim.requested, anim.loaded, anim.failed, anim.reason,
+        fps.limit, fps.active, fps.reason);
 }
 
 } // namespace
@@ -50,12 +64,14 @@ void SyncNativeStatus(bool force) {
 void OnInit() {
     dst::batch::Init();
     dst::sidecar::Init();
+    dst::fps::Init();
     SyncNativeStatus(true);
 }
 
 void OnEndOfFrame() {
     dst::batch::OnEndOfFrame();
     dst::sidecar::OnEndOfFrame();
+    dst::fps::OnEndOfFrame();
     const uint64_t frame = ++g_status_frame;
     if (frame % 120u == 0u) {
         SyncNativeStatus(true);

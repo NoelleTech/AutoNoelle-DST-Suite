@@ -24,6 +24,7 @@ void LogMsg(const char* fmt, ...) DST_PRINTF_LIKE(1, 2);
 // and <DataDir>/dst_*.txt (newest modification time wins).
 bool ReadBatchModeSetting(std::string& out_mode);
 bool ReadAnimInterpSetting(bool& out_enabled);
+bool ReadFpsLimitSetting(int& out_fps);
 
 // Writes KLEI PersistentString status JSON into <DataDir>/<userid>/client_save/dst_native_status
 // so in-game UI can report live patch and sidecar status.
@@ -31,7 +32,10 @@ void WriteNativeStatus(const char* batch_mode,
                        bool anim_requested,
                        bool anim_loaded,
                        bool anim_failed,
-                       const char* anim_reason);
+                       const char* anim_reason,
+                       int fps_limit = 0,
+                       bool fps_active = false,
+                       const char* fps_reason = "");
 
 // Idempotent one-time initialization: runs PlatformInit() followed by dst::patches::OnInit().
 void EnsureInit();

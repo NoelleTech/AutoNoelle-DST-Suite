@@ -11,6 +11,8 @@ struct NativeSettingsData {
     std::string batch_mode;
     bool has_anim_interp = false;
     bool anim_interp = true;
+    bool has_fps_limit = false;
+    int fps_limit = 0;
 };
 
 namespace detail {
@@ -119,6 +121,37 @@ inline bool ParseBatchModeToken(const std::string& raw, std::string& out_mode) {
     return false;
 }
 
+inline bool ParseFpsLimitToken(const std::string& raw, int& out_fps) {
+    const std::string s = detail::TrimLowerAscii(raw);
+    if (s.empty()) return false;
+
+    size_t tok_end = 0;
+    while (tok_end < s.size() && !std::isspace(static_cast<unsigned char>(s[tok_end]))) {
+        ++tok_end;
+    }
+    const std::string tok = s.substr(0, tok_end);
+    if (tok == "0" || tok == "unlimited" || tok == "uncapped" || tok == "off" || tok == "none") {
+        out_fps = 0;
+        return true;
+    }
+
+    int val = 0;
+    for (char c : tok) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + (c - '0');
+        if (val > 1000) return false;
+    }
+    if (val == 0) {
+        out_fps = 0;
+        return true;
+    }
+    if (val >= 30 && val <= 1000) {
+        out_fps = val;
+        return true;
+    }
+    return false;
+}
+
 inline bool ParseNativeSettingsJson(const std::string& raw, NativeSettingsData& out) {
     out = NativeSettingsData{};
 
@@ -130,7 +163,7 @@ inline bool ParseNativeSettingsJson(const std::string& raw, NativeSettingsData& 
         detail::SkipWs(raw, pos);
         if (pos >= raw.size()) break;
         if (raw[pos] == '}') {
-            return out.has_batch_mode || out.has_anim_interp;
+            return out.has_batch_mode || out.has_anim_interp || out.has_fps_limit;
         }
         if (raw[pos] == ',') {
             ++pos;
@@ -176,6 +209,12 @@ inline bool ParseNativeSettingsJson(const std::string& raw, NativeSettingsData& 
             if (ParseToggleString(val_str, parsed_toggle)) {
                 out.has_anim_interp = true;
                 out.anim_interp = parsed_toggle;
+            }
+        } else if (key == "fps_limit" && !val_str.empty()) {
+            int parsed_fps = 0;
+            if (ParseFpsLimitToken(val_str, parsed_fps)) {
+                out.has_fps_limit = true;
+                out.fps_limit = parsed_fps;
             }
         }
 

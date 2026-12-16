@@ -291,11 +291,34 @@ bool ReadAnimInterpSetting(bool& out_enabled) {
         out_enabled);
 }
 
+bool ReadFpsLimitSetting(int& out_fps) {
+    dst::config::NativeSettingsData mod_data;
+    int64_t mod_mtime = 0;
+    const bool has_mod = ReadNewestModSettings(mod_data, mod_mtime) && mod_data.has_fps_limit;
+
+    const std::string txt_path = GetDataFilePath("dst_fps_limit.txt");
+    int64_t txt_mtime = 0;
+    int txt_val = 0;
+    std::string txt_raw;
+    const bool has_txt =
+        GetFileMtimeSec(txt_path, txt_mtime) &&
+        ReadFileText(txt_path, txt_raw, 256) &&
+        dst::config::ParseFpsLimitToken(txt_raw, txt_val);
+
+    return dst::config::PickNewerSetting(
+        has_mod, mod_mtime, mod_data.fps_limit,
+        has_txt, txt_mtime, txt_val,
+        out_fps);
+}
+
 void WriteNativeStatus(const char* batch_mode,
                        bool anim_requested,
                        bool anim_loaded,
                        bool anim_failed,
-                       const char* anim_reason) {
+                       const char* anim_reason,
+                       int fps_limit,
+                       bool fps_active,
+                       const char* fps_reason) {
     const std::vector<std::string> dirs = FindClientSaveDirs();
     if (dirs.empty()) return;
 
@@ -306,20 +329,25 @@ void WriteNativeStatus(const char* batch_mode,
 #endif
     const std::string safe_mode = SanitizeJsonToken(batch_mode, "unknown");
     const std::string safe_reason = SanitizeJsonToken(anim_reason, "");
+    const std::string safe_fps_reason = SanitizeJsonToken(fps_reason, "");
     const long long now_sec = static_cast<long long>(std::time(nullptr));
 
-    char payload[512] = {};
+    char payload[768] = {};
     const int n = std::snprintf(
         payload, sizeof(payload),
         "KLEI     1 {\"abi\":1,\"ts\":%lld,\"platform\":\"%s\",\"batch_mode\":\"%s\","
-        "\"anim_requested\":%s,\"anim_loaded\":%s,\"anim_failed\":%s,\"anim_reason\":\"%s\"}",
+        "\"anim_requested\":%s,\"anim_loaded\":%s,\"anim_failed\":%s,\"anim_reason\":\"%s\","
+        "\"fps_limit\":%d,\"fps_active\":%s,\"fps_reason\":\"%s\"}",
         now_sec,
         kPlatform,
         safe_mode.c_str(),
         anim_requested ? "true" : "false",
         anim_loaded ? "true" : "false",
         anim_failed ? "true" : "false",
-        safe_reason.c_str());
+        safe_reason.c_str(),
+        fps_limit,
+        fps_active ? "true" : "false",
+        safe_fps_reason.c_str());
     if (n <= 0) return;
     const size_t len = static_cast<size_t>(n) < sizeof(payload) ? static_cast<size_t>(n) : (sizeof(payload) - 1);
 

@@ -1,0 +1,36 @@
+LIBRARY libEGL
+EXPORTS
+    eglGetError=libEGL_orig.eglGetError @1
+    eglGetDisplay=libEGL_orig.eglGetDisplay @2
+    eglInitialize=libEGL_orig.eglInitialize @3
+    eglTerminate=libEGL_orig.eglTerminate @4
+    eglQueryString=libEGL_orig.eglQueryString @5
+    eglGetConfigs=libEGL_orig.eglGetConfigs @6
+    eglChooseConfig=libEGL_orig.eglChooseConfig @7
+    eglGetConfigAttrib=libEGL_orig.eglGetConfigAttrib @8
+    eglCreateWindowSurface=libEGL_orig.eglCreateWindowSurface @9
+    eglCreatePbufferSurface=libEGL_orig.eglCreatePbufferSurface @10
+    eglCreatePixmapSurface=libEGL_orig.eglCreatePixmapSurface @11
+    eglDestroySurface=libEGL_orig.eglDestroySurface @12
+    eglQuerySurface=libEGL_orig.eglQuerySurface @13
+    eglBindAPI=libEGL_orig.eglBindAPI @14
+    eglQueryAPI=libEGL_orig.eglQueryAPI @15
+    eglWaitClient=libEGL_orig.eglWaitClient @16
+    eglReleaseThread=libEGL_orig.eglReleaseThread @17
+    eglCreatePbufferFromClientBuffer=libEGL_orig.eglCreatePbufferFromClientBuffer @18
+    eglSurfaceAttrib=libEGL_orig.eglSurfaceAttrib @19
+    eglBindTexImage=libEGL_orig.eglBindTexImage @20
+    eglReleaseTexImage=libEGL_orig.eglReleaseTexImage @21
+    eglSwapInterval=proxy_eglSwapInterval @22
+    eglCreateContext=libEGL_orig.eglCreateContext @23
+    eglDestroyContext=proxy_eglDestroyContext @24
+    eglMakeCurrent=proxy_eglMakeCurrent @25
+    eglGetCurrentContext=libEGL_orig.eglGetCurrentContext @26
+    eglGetCurrentSurface=libEGL_orig.eglGetCurrentSurface @27
+    eglGetCurrentDisplay=libEGL_orig.eglGetCurrentDisplay @28
+    eglQueryContext=libEGL_orig.eglQueryContext @29
+    eglWaitGL=libEGL_orig.eglWaitGL @30
+    eglWaitNative=libEGL_orig.eglWaitNative @31
+    eglSwapBuffers=proxy_eglSwapBuffers @32
+    eglCopyBuffers=libEGL_orig.eglCopyBuffers @33
+    eglGetProcAddress=proxy_eglGetProcAddress @34

@@ -15,6 +15,7 @@ set(CORE_SOURCES
     platform/sidecar_loader.cpp
     patch/registry.cpp
     patch/batch/batch_patch.cpp
+    patch/fps_unlock/fps_unlock_patch.cpp
 )
 
 if(APPLE)
@@ -75,6 +76,100 @@ elseif(WIN32)
     endif()
     # IMPORTANT: Never link against opengl32 here (we ARE the opengl32.dll proxy).
     target_link_libraries(opengl32 PRIVATE gdi32 kernel32)
+
+    # Windows ANGLE (OpenGL ES 2.0 -> D3D9) proxies used by Steam Windows DST.
+    if(MSVC)
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+            set(DST_MSVC_MACHINE "X64")
+        else()
+            set(DST_MSVC_MACHINE "X86")
+        endif()
+        set(DST_GLES2_EXP "${CMAKE_CURRENT_BINARY_DIR}/libGLESv2_fwd.exp")
+        set(DST_GLES2_IMPLIB "${CMAKE_CURRENT_BINARY_DIR}/libGLESv2_fwd.lib")
+        add_custom_command(
+            OUTPUT "${DST_GLES2_EXP}" "${DST_GLES2_IMPLIB}"
+            COMMAND "${CMAKE_AR}" /NOLOGO "/MACHINE:${DST_MSVC_MACHINE}"
+                    "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/platform/win32/libGLESv2.def"
+                    "/OUT:${DST_GLES2_IMPLIB}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/platform/win32/libGLESv2.def"
+            COMMENT "Generating libGLESv2 export object"
+        )
+        set(DST_EGL_EXP "${CMAKE_CURRENT_BINARY_DIR}/libEGL_fwd.exp")
+        set(DST_EGL_IMPLIB "${CMAKE_CURRENT_BINARY_DIR}/libEGL_fwd.lib")
+        add_custom_command(
+            OUTPUT "${DST_EGL_EXP}" "${DST_EGL_IMPLIB}"
+            COMMAND "${CMAKE_AR}" /NOLOGO "/MACHINE:${DST_MSVC_MACHINE}"
+                    "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/platform/win32/libEGL.def"
+                    "/OUT:${DST_EGL_IMPLIB}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/platform/win32/libEGL.def"
+            COMMENT "Generating libEGL export object"
+        )
+        add_custom_target(dst_angle_gles2_exp DEPENDS "${DST_GLES2_EXP}")
+        add_custom_target(dst_angle_egl_exp DEPENDS "${DST_EGL_EXP}")
+    endif()
+
+    add_library(dst_angle_gles2 SHARED
+        ${CORE_SOURCES}
+        platform/win32/entry_angle_gles2.cpp
+    )
+    if(MSVC)
+        add_dependencies(dst_angle_gles2 dst_angle_gles2_exp)
+        target_link_options(dst_angle_gles2 PRIVATE "${DST_GLES2_EXP}")
+    else()
+        target_sources(dst_angle_gles2 PRIVATE platform/win32/libGLESv2.def)
+    endif()
+    set_target_properties(dst_angle_gles2 PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "libGLESv2"
+        SUFFIX ".dll"
+    )
+    target_compile_definitions(dst_angle_gles2 PRIVATE
+        _CRT_SECURE_NO_WARNINGS
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+    if(MSVC)
+        set_property(TARGET dst_angle_gles2 PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(dst_angle_gles2 PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(dst_angle_gles2 PRIVATE -Wall -Wextra)
+        target_link_options(dst_angle_gles2 PRIVATE -static -static-libgcc -static-libstdc++)
+        if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+            target_link_options(dst_angle_gles2 PRIVATE -Wl,--enable-stdcall-fixup)
+        endif()
+    endif()
+    target_link_libraries(dst_angle_gles2 PRIVATE kernel32)
+
+    add_library(dst_angle_egl SHARED
+        platform/win32/entry_angle_egl.cpp
+    )
+    if(MSVC)
+        add_dependencies(dst_angle_egl dst_angle_egl_exp)
+        target_link_options(dst_angle_egl PRIVATE "${DST_EGL_EXP}")
+    else()
+        target_sources(dst_angle_egl PRIVATE platform/win32/libEGL.def)
+    endif()
+    set_target_properties(dst_angle_egl PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "libEGL"
+        SUFFIX ".dll"
+    )
+    target_compile_definitions(dst_angle_egl PRIVATE
+        _CRT_SECURE_NO_WARNINGS
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+    if(MSVC)
+        set_property(TARGET dst_angle_egl PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(dst_angle_egl PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(dst_angle_egl PRIVATE -Wall -Wextra)
+        target_link_options(dst_angle_egl PRIVATE -static -static-libgcc -static-libstdc++)
+        if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+            target_link_options(dst_angle_egl PRIVATE -Wl,--enable-stdcall-fixup)
+        endif()
+    endif()
+    target_link_libraries(dst_angle_egl PRIVATE kernel32)
 
     add_library(dst_anim_interp SHARED
         platform/win32/binary_hook_win32.cpp

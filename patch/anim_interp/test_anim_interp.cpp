@@ -3,6 +3,7 @@
 #endif
 
 #include "anim_interp_math.h"
+#include "anim_interp_win64_resolver.h"
 
 #include <cassert>
 #include <cmath>
@@ -560,6 +561,366 @@ void TestActiveAnimTable() {
     std::printf("[PASS] ActiveAnimTable record/lookup, eviction, and 2000-key stress test\n");
 }
 
+void WriteLE32(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+    assert(off + 4 <= buf.size());
+    std::memcpy(buf.data() + off, &v, 4);
+}
+
+void WriteLE64(std::vector<uint8_t>& buf, size_t off, uint64_t v) {
+    assert(off + 8 <= buf.size());
+    std::memcpy(buf.data() + off, &v, 8);
+}
+
+void TestWin64ResolverSyntheticShiftedOffsets() {
+    // Simulate a future DST update where EVERY struct offset, stack size, alignment padding,
+    // and Sim multiple-inheritance thunk adjustment has shifted.
+    constexpr uint64_t kTextVA = 0x140001000ULL;
+    constexpr uint64_t kRdataVA = 0x140500000ULL;
+    constexpr uint64_t kDataVA = 0x140600000ULL;
+
+    std::vector<uint8_t> text(0x2000, 0xcc);
+    std::vector<uint8_t> rdata(0x1000, 0x00);
+    std::vector<uint8_t> data(0x1000, 0x00);
+
+    auto emit_str = [&](size_t& rcur, const char* s) -> uint64_t {
+        const size_t len = std::strlen(s) + 1;
+        std::memcpy(rdata.data() + rcur, s, len);
+        const uint64_t va = kRdataVA + rcur;
+        rcur = (rcur + len + 7) & ~size_t(7);
+        return va;
+    };
+
+    auto emit_lua_entry = [&](size_t& dcur, uint64_t str_va, uint64_t fn_va) {
+        WriteLE64(data, dcur, str_va);
+        WriteLE64(data, dcur + 8, fn_va);
+        WriteLE64(data, dcur + 16, 0);
+        dcur += 0x18;
+    };
+
+    auto emit_bytes = [&](size_t off, std::initializer_list<uint8_t> bs) {
+        size_t i = 0;
+        for (uint8_t b : bs) text[off + i++] = b;
+    };
+
+    // Shifted target offsets
+    constexpr uint8_t kEnt = 0x20;
+    constexpr uint8_t kCurTime = 0x38;
+    constexpr uint8_t kDeltaMult = 0x44;
+    constexpr uint32_t kLoopMode = 0xa8;
+    constexpr uint32_t kPaused = 0xb1;
+    constexpr uint32_t kAnimInst = 0x120;
+    constexpr uint32_t kAwp = 0x168;
+    constexpr uint32_t kEntSim = 0x110;
+    constexpr uint32_t kEntPaused = 0x1f8;
+    constexpr uint32_t kInstTime = 0x144;
+    constexpr uint32_t kNodeAnim = 0xd8;
+    constexpr uint32_t kNodeMode = 0xe8;
+    constexpr uint32_t kNodeTime = 0xec;
+    constexpr uint8_t kSimTs = 0x58;
+    constexpr uint32_t kSimTick = 0xac;
+    constexpr uint32_t kSimAccum = 0x284;
+    constexpr uint8_t kSimAdj = 0x38;
+
+    size_t rcur = 0x20;
+    const uint64_t s_dm = emit_str(rcur, "SetDeltaTimeMultiplier");
+    const uint64_t s_awp = emit_str(rcur, "AnimateWhilePaused");
+    const uint64_t s_pause = emit_str(rcur, "Pause");
+    const uint64_t s_gcat = emit_str(rcur, "GetCurrentAnimationTime");
+    const uint64_t s_settime = emit_str(rcur, "SetTime");
+    const uint64_t s_isawake = emit_str(rcur, "IsAwake");
+    const uint64_t s_frustum = emit_str(rcur, "FrustumCheck");
+    const uint64_t s_setts = emit_str(rcur, "SetTimeScale");
+    const uint64_t s_getts = emit_str(rcur, "GetTimeScale");
+    const uint64_t s_gettick = emit_str(rcur, "GetTick");
+    const uint64_t s_prof = emit_str(rcur, "Simulation::luaUpdate");
+
+    // Place synthetic Lua wrappers & C++ callees in .text
+    constexpr size_t off_lua_dm = 0x100, off_cpp_dm = 0x180;
+    constexpr size_t off_lua_awp = 0x200, off_cpp_awp = 0x280;
+    constexpr size_t off_lua_pause = 0x300, off_cpp_pause = 0x380;
+    constexpr size_t off_lua_gcat = 0x400, off_cpp_gcat = 0x480;
+    constexpr size_t off_lua_settime = 0x500, off_cpp_settime = 0x580;
+    constexpr size_t off_lua_isawake = 0x600;
+    constexpr size_t off_lua_frustum = 0x680;
+    constexpr size_t off_lua_setts = 0x700;
+    constexpr size_t off_lua_getts = 0x740;
+    constexpr size_t off_lua_gettick = 0x780;
+
+    auto emit_anim_wrapper = [&](size_t lua_off, size_t cpp_off) {
+        emit_bytes(lua_off, {0x48, 0x8b, 0x4b, 0x08, 0xe8, 0, 0, 0, 0, 0xc3});
+        WriteLE32(text, lua_off + 5, static_cast<uint32_t>(static_cast<int32_t>(cpp_off) - static_cast<int32_t>(lua_off + 9)));
+    };
+    emit_anim_wrapper(off_lua_dm, off_cpp_dm);
+    emit_anim_wrapper(off_lua_awp, off_cpp_awp);
+    emit_anim_wrapper(off_lua_pause, off_cpp_pause);
+    emit_anim_wrapper(off_lua_gcat, off_cpp_gcat);
+    emit_anim_wrapper(off_lua_settime, off_cpp_settime);
+
+    // C++ AnimState methods with shifted offsets
+    emit_bytes(off_cpp_dm, {0xf3, 0x0f, 0x10, 0x41, kDeltaMult, 0xc3});
+    emit_bytes(off_cpp_awp, {0x38, 0x91, 0, 0, 0, 0, 0xc3});
+    WriteLE32(text, off_cpp_awp + 2, kAwp);
+    emit_bytes(off_cpp_pause, {0x38, 0x91, 0, 0, 0, 0, 0xc3});
+    WriteLE32(text, off_cpp_pause + 2, kPaused);
+    emit_bytes(off_cpp_gcat, {
+        0x83, 0xb9, 0, 0, 0, 0, 0x01,
+        0x48, 0x8b, 0x81, 0, 0, 0, 0,
+        0xf3, 0x0f, 0x10, 0x4a, 0x40,
+        0xf3, 0x0f, 0x10, 0x41, kCurTime,
+        0xc3
+    });
+    WriteLE32(text, off_cpp_gcat + 2, kLoopMode);
+    WriteLE32(text, off_cpp_gcat + 10, kAnimInst);
+    emit_bytes(off_cpp_settime, {0xf3, 0x0f, 0x11, 0x43, kCurTime, 0xc3});
+
+    // Entity Lua methods
+    emit_bytes(off_lua_isawake, {0x48, 0x8b, 0x01, 0x38, 0x90, 0, 0, 0, 0, 0x0f, 0x94, 0xc2, 0xc3});
+    WriteLE32(text, off_lua_isawake + 5, kEntPaused);
+    emit_bytes(off_lua_frustum, {0x48, 0x8b, 0x03, 0x48, 0x85, 0xc0, 0x74, 0x10, 0x48, 0x8b, 0x80, 0, 0, 0, 0, 0xc3});
+    WriteLE32(text, off_lua_frustum + 11, kEntSim);
+
+    // Sim Lua methods
+    emit_bytes(off_lua_setts, {0xc3});
+    emit_bytes(off_lua_getts, {0x48, 0x8b, 0x01, 0x66, 0x0f, 0x6e, 0x48, kSimTs, 0xc3});
+    emit_bytes(off_lua_gettick, {0x48, 0x8b, 0x01, 0x8b, 0x88, 0, 0, 0, 0, 0xc3});
+    WriteLE32(text, off_lua_gettick + 5, kSimTick);
+
+    // Emit 3 separated Lua method tables in .data
+    size_t dcur = 0x20;
+    emit_lua_entry(dcur, s_dm, kTextVA + off_lua_dm);
+    emit_lua_entry(dcur, s_awp, kTextVA + off_lua_awp);
+    emit_lua_entry(dcur, s_pause, kTextVA + off_lua_pause);
+    emit_lua_entry(dcur, s_gcat, kTextVA + off_lua_gcat);
+    emit_lua_entry(dcur, s_settime, kTextVA + off_lua_settime);
+    dcur += 0x30;
+    emit_lua_entry(dcur, s_isawake, kTextVA + off_lua_isawake);
+    emit_lua_entry(dcur, s_frustum, kTextVA + off_lua_frustum);
+    dcur += 0x30;
+    emit_lua_entry(dcur, s_setts, kTextVA + off_lua_setts);
+    emit_lua_entry(dcur, s_getts, kTextVA + off_lua_getts);
+    emit_lua_entry(dcur, s_gettick, kTextVA + off_lua_gettick);
+
+    // AnimRenderNode::Render with shifted stack (0x520) & node offsets
+    constexpr size_t off_render = 0x800;
+    constexpr size_t off_render_dtor = 0x860;
+    emit_bytes(off_render, {
+        0x40, 0x53, 0x57, 0x41, 0x56, 0x48, 0x81, 0xec, 0x20, 0x05, 0x00, 0x00,
+        0x48, 0x8b, 0xd9, 0x48, 0x8b, 0x8a, 0x50, 0x09, 0x00, 0x00,
+        0x48, 0x8b, 0xfa, 0x48, 0x8b, 0x49, 0x30,
+        0xe8, 0x00, 0x00, 0x00, 0x00,
+        0x8b, 0x93, 0, 0, 0, 0,
+        0x48, 0x8b, 0x8b, 0, 0, 0, 0,
+        0xf3, 0x0f, 0x10, 0x93, 0, 0, 0, 0,
+        0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3
+    });
+    WriteLE32(text, off_render + 36, kNodeMode);
+    WriteLE32(text, off_render + 43, kNodeAnim);
+    WriteLE32(text, off_render + 51, kNodeTime);
+    emit_bytes(off_render_dtor, {0xc3});
+
+    // AnimInstance::QueueRender + AnimRenderNode::ctor referencing vtable
+    constexpr size_t off_qr = 0x900;
+    constexpr size_t off_qr_neighbor = 0x9c0;
+    constexpr size_t off_ctor = 0xa00;
+    emit_bytes(off_qr, {
+        0x48, 0x89, 0x6c, 0x24, 0x20, 0x48, 0x89, 0x74, 0x24, 0x28, 0x57, 0x48, 0x83, 0xec, 0x30,
+        0xf6, 0x81, 0x90, 0x02, 0x00, 0x00, 0x01,
+        0x49, 0x8b, 0xf8, 0x48, 0x8b, 0xea, 0x48, 0x8b, 0xf1,
+        0x0f, 0x85, 0x80, 0x00, 0x00, 0x00,
+        0x48, 0x83, 0xb9, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x84, 0x70, 0x00, 0x00, 0x00,
+        0x48, 0x83, 0xb9, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x84, 0x60, 0x00, 0x00, 0x00,
+        0xb9, 0x40, 0x02, 0x00, 0x00,
+        0x48, 0x89, 0x5c, 0x24, 0x40,
+        0xe8, 0x00, 0x00, 0x00, 0x00,
+        0x90, 0xe8, 0, 0, 0, 0, 0xc3
+    });
+    WriteLE32(text, off_qr + 82, static_cast<uint32_t>(static_cast<int32_t>(off_ctor) - static_cast<int32_t>(off_qr + 86)));
+    emit_bytes(off_qr_neighbor, {0xc3});
+
+    // AnimState::UpdateImpl & thunks separated by unusual 3 bytes of 0x90 (NO 0xcc!)
+    constexpr size_t off_upd_impl = 0xb00;
+    constexpr size_t off_upd1 = 0xc00;
+    constexpr size_t off_upd2 = 0xc0b; // only 3 bytes gap (0x90, 0x90, 0x90)
+    emit_bytes(off_upd1, {0x45, 0x33, 0xc0, 0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90});
+    WriteLE32(text, off_upd1 + 4, static_cast<uint32_t>(static_cast<int32_t>(off_upd_impl) - static_cast<int32_t>(off_upd1 + 8)));
+    emit_bytes(off_upd2, {0x80, 0xb9, 0, 0, 0, 0, 0x00, 0x41, 0x0f, 0x94, 0xc0, 0xe9, 0, 0, 0, 0});
+    WriteLE32(text, off_upd2 + 2, kAwp);
+    WriteLE32(text, off_upd2 + 12, static_cast<uint32_t>(static_cast<int32_t>(off_upd_impl) - static_cast<int32_t>(off_upd2 + 16)));
+
+    emit_bytes(off_upd_impl, {
+        0x40, 0x53, 0x48, 0x83, 0xec, 0x40,
+        0x80, 0xb9, 0, 0, 0, 0, 0x00,
+        0x48, 0x8b, 0x41, kEnt,
+        0x80, 0xb8, 0, 0, 0, 0, 0x00,
+        0x90, 0x90,
+        0xf3, 0x0f, 0x11, 0x43, kCurTime,
+        0xf3, 0x0f, 0x11, 0x87, 0, 0, 0, 0,
+        0xc3
+    });
+    WriteLE32(text, off_upd_impl + 8, kPaused);
+    WriteLE32(text, off_upd_impl + 19, kEntPaused);
+    WriteLE32(text, off_upd_impl + 35, kInstTime);
+
+    // Sim::Update with Simulation::luaUpdate anchor and shifted m_simAccum
+    constexpr size_t off_sim_upd = 0xd00;
+    emit_bytes(off_sim_upd, {
+        0xf3, 0x0f, 0x58, 0x83, 0, 0, 0, 0,
+        0x0f, 0x2f, 0xc6,
+        0xf3, 0x0f, 0x11, 0x83, 0, 0, 0, 0,
+        0x48, 0x8d, 0x15, 0, 0, 0, 0,
+        0xc3
+    });
+    WriteLE32(text, off_sim_upd + 4, kSimAccum);
+    WriteLE32(text, off_sim_upd + 15, kSimAccum);
+    WriteLE32(text, off_sim_upd + 22, static_cast<uint32_t>(static_cast<int64_t>(s_prof) - static_cast<int64_t>(kTextVA + off_sim_upd + 26)));
+
+    // Sim v30 + Sim::~Sim thunk (adj = 0x38) + primary dtor
+    constexpr size_t off_sim_thunk = 0xe00;
+    constexpr size_t off_sim_v30 = 0xe20;
+    constexpr size_t off_sim_dtor = 0xe80;
+    emit_bytes(off_sim_thunk, {0x48, 0x83, 0xe9, kSimAdj, 0xe9, 0, 0, 0, 0});
+    WriteLE32(text, off_sim_thunk + 5, static_cast<uint32_t>(static_cast<int32_t>(off_sim_dtor) - static_cast<int32_t>(off_sim_thunk + 9)));
+    emit_bytes(off_sim_v30, {
+        0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xec, 0x40,
+        0x48, 0x8b, 0xd9, 0x8b, 0x4a, 0x10, 0x83, 0xe9, 0x0a, 0x74, 0x22,
+        0x83, 0xf9, 0x01, 0x0f, 0x85, 0x11, 0x00, 0x00, 0x00,
+        0x83, 0x7b, 0x78, 0x00, 0x0f, 0x86, 0x22, 0x00, 0x00, 0x00,
+        0xc7, 0x44, 0x24, 0x50, 0x0b, 0x00, 0x00, 0x00, 0xc3
+    });
+    emit_bytes(off_sim_dtor, {0xc3});
+
+    // Vtables in .rdata
+    constexpr size_t rvt_render = 0x400;
+    WriteLE64(rdata, rvt_render, kTextVA + off_render);
+    WriteLE64(rdata, rvt_render + 8, kTextVA + off_render_dtor);
+
+    // Wire AnimRenderNode::ctor lea rax, [rip+rel32] -> rvt_render
+    emit_bytes(off_ctor, {0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3});
+    WriteLE32(text, off_ctor + 3, static_cast<uint32_t>(static_cast<int64_t>(kRdataVA + rvt_render) - static_cast<int64_t>(kTextVA + off_ctor + 7)));
+
+    constexpr size_t rvt_qr = 0x440;
+    WriteLE64(rdata, rvt_qr, kTextVA + off_qr);
+    WriteLE64(rdata, rvt_qr + 8, kTextVA + off_qr_neighbor);
+
+    constexpr size_t rvt_upd = 0x480;
+    WriteLE64(rdata, rvt_upd, kTextVA + off_upd1);
+
+    constexpr size_t rvt_sim = 0x500;
+    WriteLE64(rdata, rvt_sim - 8, kTextVA + off_sim_thunk);
+    WriteLE64(rdata, rvt_sim, kTextVA + off_sim_v30);
+    WriteLE64(rdata, rvt_sim + 8, kTextVA + off_sim_dtor);
+
+    const SectionView tv{text.data(), kTextVA, text.size()};
+    const SectionView rv{rdata.data(), kRdataVA, rdata.size()};
+    const SectionView dv{data.data(), kDataVA, data.size()};
+
+    Win64ResolvedLayout res{};
+    const bool ok = ResolveWin64Layout(tv, rv, dv, res);
+    assert(ok);
+    assert(res.offsets.anim_state_entity == kEnt);
+    assert(res.offsets.anim_state_cur_time == kCurTime);
+    assert(res.offsets.anim_state_delta_mult == kDeltaMult);
+    assert(res.offsets.anim_state_loop_mode == kLoopMode);
+    assert(res.offsets.anim_state_paused == kPaused);
+    assert(res.offsets.anim_state_anim_inst == kAnimInst);
+    assert(res.offsets.anim_state_animate_while_paused == kAwp);
+    assert(res.offsets.entity_sim == kEntSim);
+    assert(res.offsets.entity_is_paused == kEntPaused);
+    assert(res.offsets.anim_inst_time == kInstTime);
+    assert(res.offsets.render_node_anim == kNodeAnim);
+    assert(res.offsets.render_node_mode == kNodeMode);
+    assert(res.offsets.render_node_time == kNodeTime);
+    assert(res.offsets.sim_time_scale == kSimTs);
+    assert(res.offsets.sim_tick == kSimTick);
+    assert(res.offsets.sim_accum == kSimAccum);
+    assert(res.slot_render_va == kRdataVA + rvt_render);
+    assert(res.slot_update_va == kRdataVA + rvt_upd);
+    assert(res.queue_slot_count == 1u && res.queue_slots_va[0] == kRdataVA + rvt_qr);
+    assert(res.render_ctor_vtable_matched);
+    assert(res.anim_duration_layout_checked);
+    assert(res.sim_sync_ok && res.sim_slot_count == 1u && res.sim_thunk_adj[0] == kSimAdj);
+
+    // Cross-validation negative test: mismatch UpdateImpl m_paused vs Lua Pause -> must reject!
+    WriteLE32(text, off_upd_impl + 8, kPaused + 4);
+    Win64ResolvedLayout bad{};
+    assert(!ResolveWin64Layout(tv, rv, dv, bad));
+    assert(!bad.error.empty());
+
+    std::printf("[PASS] Win64 dynamic resolver synthetic shifted-offset & cross-validation test\n");
+}
+
+void TestWin64ResolverRealBinary() {
+    const char* exe_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Don't Starve Together\\bin64\\dontstarve_steam_x64.exe";
+    std::FILE* f = std::fopen(exe_path, "rb");
+    if (!f) {
+        std::printf("[SKIP] Real dontstarve_steam_x64.exe Win64 resolver test (local DST binary not present)\n");
+        return;
+    }
+    std::fseek(f, 0, SEEK_END);
+    const long fsize = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    assert(fsize > 4096);
+    std::vector<uint8_t> buf(static_cast<size_t>(fsize));
+    assert(std::fread(buf.data(), 1, buf.size(), f) == buf.size());
+    std::fclose(f);
+
+    uint32_t e_lfanew = 0;
+    std::memcpy(&e_lfanew, buf.data() + 0x3c, 4);
+    uint16_t num_sec = 0;
+    uint16_t opt_size = 0;
+    uint64_t image_base = 0;
+    std::memcpy(&num_sec, buf.data() + e_lfanew + 6, 2);
+    std::memcpy(&opt_size, buf.data() + e_lfanew + 20, 2);
+    std::memcpy(&image_base, buf.data() + e_lfanew + 24 + 24, 8);
+
+    SectionView text_view{}, rdata_view{}, data_view{};
+    const size_t sec_off = static_cast<size_t>(e_lfanew) + 24u + static_cast<size_t>(opt_size);
+    for (uint16_t i = 0; i < num_sec; ++i) {
+        const size_t s = sec_off + static_cast<size_t>(i) * 40u;
+        char name[9] = {};
+        std::memcpy(name, buf.data() + s, 8);
+        uint32_t vsize = 0, vaddr = 0, rsize = 0, roff = 0;
+        std::memcpy(&vsize, buf.data() + s + 8, 4);
+        std::memcpy(&vaddr, buf.data() + s + 12, 4);
+        std::memcpy(&rsize, buf.data() + s + 16, 4);
+        std::memcpy(&roff, buf.data() + s + 20, 4);
+        const size_t avail = std::min<size_t>(rsize, buf.size() - roff);
+        SectionView sv{buf.data() + roff, image_base + vaddr, avail};
+        if (std::strcmp(name, ".text") == 0) text_view = sv;
+        else if (std::strcmp(name, ".rdata") == 0) rdata_view = sv;
+        else if (std::strcmp(name, ".data") == 0) data_view = sv;
+    }
+
+    Win64ResolvedLayout res{};
+    const bool ok = ResolveWin64Layout(text_view, rdata_view, data_view, res);
+    if (!ok) {
+        std::fprintf(stderr, "ResolveWin64Layout failed on real exe: %s\n", res.error.c_str());
+    }
+    assert(ok);
+    assert(res.render_ctor_vtable_matched);
+    assert(res.anim_duration_layout_checked);
+    assert(res.sim_sync_ok);
+    assert(res.offsets.anim_state_entity == 0x18);
+    assert(res.offsets.anim_state_cur_time == 0x28);
+    assert(res.offsets.anim_state_delta_mult == 0x2c);
+    assert(res.offsets.anim_state_loop_mode == 0x90);
+    assert(res.offsets.anim_state_paused == 0x99);
+    assert(res.offsets.anim_state_anim_inst == 0xf0);
+    assert(res.offsets.anim_state_animate_while_paused == 0x130);
+    assert(res.offsets.entity_sim == 0xf0);
+    assert(res.offsets.entity_is_paused == 0x1c4);
+    assert(res.offsets.anim_inst_time == 0x118);
+    assert(res.offsets.render_node_anim == 0xb0);
+    assert(res.offsets.render_node_mode == 0xc0);
+    assert(res.offsets.render_node_time == 0xc4);
+    assert(res.offsets.sim_time_scale == 0x44);
+    assert(res.offsets.sim_tick == 0x90);
+    assert(res.offsets.sim_accum == 0x238);
+
+    std::printf("[PASS] Real dontstarve_steam_x64.exe dynamic resolution (all 16 offsets + %zu queue slots + %zu sim vtables)\n",
+                res.queue_slot_count, res.sim_slot_count);
+}
+
 } // namespace
 
 int main() {
@@ -570,5 +931,7 @@ int main() {
     TestInterpolateFrameElements();
     TestRealPigActionsAnimBin();
     TestActiveAnimTable();
+    TestWin64ResolverSyntheticShiftedOffsets();
+    TestWin64ResolverRealBinary();
     return 0;
 }

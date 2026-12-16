@@ -937,6 +937,13 @@ AddPrefabPostInit("forest", function(inst)
         end)
     end
 
+    if inst.components.forestresourcespawner ~= nil then
+        inst:PushEvent("ms_enableresourcerenewal", false)
+        inst:DoTaskInTime(0, function(w)
+            w:PushEvent("ms_enableresourcerenewal", false)
+        end)
+    end
+
     for _, comp_name in ipairs(DISABLED_WORLD_COMPONENTS) do
         local comp = inst.components[comp_name]
         if comp ~= nil then

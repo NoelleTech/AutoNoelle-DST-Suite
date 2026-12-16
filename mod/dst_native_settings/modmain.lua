@@ -27,12 +27,15 @@ local IS_ZH = IsChineseLocale()
 local TEXT = IS_ZH and {
     BATCH_LABEL = "原生渲染合批",
     ANIM_LABEL = "骨骼动画补帧",
+    FPS_LABEL = "渲染帧率上限",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "关闭",
     ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "开启",
+    FPS_UNLIMITED = "无限制",
     BATCH_TIP_BASE = "合并相同状态的动画渲染批次以显著降低 Draw Call 与 CPU 开销（点击应用后约 0.5 秒热生效）。",
     ANIM_TIP_BASE = "在固定逻辑步（30 FPS）之间对骨骼关键帧进行平滑补帧，匹配高刷新率显示（点击应用后在下一逻辑帧边界热生效）。",
+    FPS_TIP_BASE = "解除原版 60 FPS 渲染上限并动态管理垂直同步，逻辑模拟仍固定 30 FPS 不加速（点击应用后约 0.5 秒热生效）。",
     STATUS_PREFIX = "\n当前状态：",
-    HOST_NOT_DETECTED = "未检测到原生补丁库（opengl32.dll / libdst_batch.dylib 未加载）。",
+    HOST_NOT_DETECTED = "未检测到原生补丁库（libGLESv2.dll / opengl32.dll / libdst_batch.dylib 未加载）。",
     BATCH_ACTIVE_ALL = "已启用（全量合批）",
     BATCH_ACTIVE_OFF = "已关闭（原生合批旁路）",
     BATCH_ACTIVE_CUSTOM = "已启用（自定义模式：%s）",
@@ -43,15 +46,24 @@ local TEXT = IS_ZH and {
     ANIM_INIT_FAILED = "开启失败：补间模块初始化或特征码挂载失败（请查看 dst_batch_stats.log）",
     ANIM_LOAD_FAILED = "开启失败：旁挂模块加载失败（请查看 dst_batch_stats.log）",
     ANIM_ERROR = "开启失败：%s",
+    FPS_ACTIVE_UNLIMITED = "已解除 60 帧限制（当前：无限制，垂直同步已关闭）",
+    FPS_ACTIVE_UNLOCKED = "已生效（上限 %d FPS，垂直同步已关闭）",
+    FPS_ACTIVE_DEFAULT = "已生效（上限 %d FPS，保持原版垂直同步）",
+    FPS_WAITING = "等待游戏主循环挂载中…",
+    FPS_UNSUPPORTED = "当前平台暂不支持原生帧率解锁",
+    FPS_FAILED = "未生效：%s（请查看 dst_batch_stats.log）",
 } or {
     BATCH_LABEL = "Native GL Batch",
     ANIM_LABEL = "Anim Interp",
+    FPS_LABEL = "Render FPS Limit",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "Disabled",
     ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "Enabled",
+    FPS_UNLIMITED = "Unlimited",
     BATCH_TIP_BASE = "Batches compatible animation draws to reduce draw calls and CPU overhead (hot-applies in ~0.5s on Apply).",
     ANIM_TIP_BASE = "Interpolates skeletal keyframe poses between 30 FPS sim ticks for high-refresh displays (hot-arms on next sim tick).",
+    FPS_TIP_BASE = "Unlocks the hardcoded 60 FPS render cap and toggles VSync dynamically while keeping 30 FPS sim speed (hot-applies in ~0.5s).",
     STATUS_PREFIX = "\nStatus: ",
-    HOST_NOT_DETECTED = "Native GL host not detected (opengl32.dll / libdst_batch.dylib not loaded).",
+    HOST_NOT_DETECTED = "Native GL host not detected (libGLESv2.dll / opengl32.dll / libdst_batch.dylib not loaded).",
     BATCH_ACTIVE_ALL = "Active (all draws)",
     BATCH_ACTIVE_OFF = "Disabled (bypassed)",
     BATCH_ACTIVE_CUSTOM = "Active (custom mode: %s)",
@@ -62,6 +74,12 @@ local TEXT = IS_ZH and {
     ANIM_INIT_FAILED = "Enable failed: sidecar init/hook failed (see dst_batch_stats.log)",
     ANIM_LOAD_FAILED = "Enable failed: failed to load sidecar library (see dst_batch_stats.log)",
     ANIM_ERROR = "Enable failed: %s",
+    FPS_ACTIVE_UNLIMITED = "Unlocked (Unlimited, VSync off)",
+    FPS_ACTIVE_UNLOCKED = "Active (%d FPS cap, VSync off)",
+    FPS_ACTIVE_DEFAULT = "Active (%d FPS cap, default VSync)",
+    FPS_WAITING = "Waiting for game main loop...",
+    FPS_UNSUPPORTED = "Native FPS unlock is not supported on this platform",
+    FPS_FAILED = "Inactive: %s (see dst_batch_stats.log)",
 }
 
 local function NowSec()
@@ -73,8 +91,11 @@ end
 
 local cached_batch_mode = "all"
 local cached_anim_interp = true
+local cached_fps_limit = 0
 local cached_status = nil
 local cached_status_alive = false
+
+local FPS_PRESETS = { 60, 90, 120, 144, 240, 0 }
 
 local function NormalizeBatchMode(mode)
     if mode == "off" then
@@ -98,6 +119,29 @@ local function NormalizeAnimInterp(val)
         return lower ~= "off" and lower ~= "false" and lower ~= "0" and lower ~= "no"
     end
     return true
+end
+
+local function NormalizeFpsLimit(val)
+    if val == nil then
+        return 0
+    end
+    if type(val) == "string" then
+        local lower = string.lower(val)
+        if lower == "unlimited" or lower == "uncapped" or lower == "off" or lower == "none" or lower == "0" then
+            return 0
+        end
+        val = tonumber(lower)
+    end
+    if type(val) == "number" then
+        local n = math.floor(val + 0.5)
+        if n <= 0 then
+            return 0
+        end
+        if n >= 30 and n <= 1000 then
+            return n
+        end
+    end
+    return 0
 end
 
 local function DecodeJsonSafe(str)
@@ -125,7 +169,7 @@ end
 local function LoadSettingsAndStatus(cb)
     if not TheSim or not TheSim.GetPersistentString then
         if cb then
-            cb(cached_batch_mode, cached_anim_interp, cached_status, cached_status_alive, false, false)
+            cb(cached_batch_mode, cached_anim_interp, cached_fps_limit, cached_status, cached_status_alive, false, false, false)
         end
         return
     end
@@ -138,6 +182,7 @@ local function LoadSettingsAndStatus(cb)
 
             local has_saved_batch = (settings ~= nil and settings.batch_mode ~= nil)
             local has_saved_anim = (settings ~= nil and settings.anim_interp ~= nil)
+            local has_saved_fps = (settings ~= nil and settings.fps_limit ~= nil)
 
             local batch_mode = cached_batch_mode
             if has_saved_batch then
@@ -153,23 +198,33 @@ local function LoadSettingsAndStatus(cb)
                 anim_interp = NormalizeAnimInterp(status.anim_requested)
             end
 
+            local fps_limit = cached_fps_limit
+            if has_saved_fps then
+                fps_limit = NormalizeFpsLimit(settings.fps_limit)
+            elseif alive and status.fps_limit ~= nil then
+                fps_limit = NormalizeFpsLimit(status.fps_limit)
+            end
+
             cached_batch_mode = batch_mode
             cached_anim_interp = anim_interp
+            cached_fps_limit = fps_limit
             cached_status = status
             cached_status_alive = alive
 
             if cb then
-                cb(batch_mode, anim_interp, status, alive, has_saved_batch, has_saved_anim)
+                cb(batch_mode, anim_interp, fps_limit, status, alive, has_saved_batch, has_saved_anim, has_saved_fps)
             end
         end)
     end)
 end
 
-local function SaveSettings(batch_mode, anim_interp)
+local function SaveSettings(batch_mode, anim_interp, fps_limit)
     local norm_batch = NormalizeBatchMode(batch_mode)
     local norm_anim = NormalizeAnimInterp(anim_interp)
+    local norm_fps = NormalizeFpsLimit(fps_limit)
     cached_batch_mode = norm_batch
     cached_anim_interp = norm_anim
+    cached_fps_limit = norm_fps
 
     if not TheSim or not TheSim.SetPersistentString or not GLOBAL.json or not GLOBAL.json.encode then
         return
@@ -178,6 +233,7 @@ local function SaveSettings(batch_mode, anim_interp)
     local payload = GLOBAL.json.encode({
         batch_mode = norm_batch,
         anim_interp = norm_anim,
+        fps_limit = norm_fps,
         updated_at = NowSec(),
     })
     TheSim:SetPersistentString(SETTINGS_FILE, payload, false)
@@ -221,6 +277,33 @@ local function BuildAnimTooltip(status, alive)
         line = TEXT.ANIM_DISABLED
     end
     return TEXT.ANIM_TIP_BASE .. TEXT.STATUS_PREFIX .. line
+end
+
+local function BuildFpsTooltip(status, alive)
+    if not alive or type(status) ~= "table" then
+        return TEXT.FPS_TIP_BASE .. TEXT.STATUS_PREFIX .. TEXT.HOST_NOT_DETECTED
+    end
+    local line
+    if status.fps_active then
+        local lim = NormalizeFpsLimit(status.fps_limit)
+        if lim <= 0 then
+            line = TEXT.FPS_ACTIVE_UNLIMITED
+        elseif lim > 60 then
+            line = string.format(TEXT.FPS_ACTIVE_UNLOCKED, lim)
+        else
+            line = string.format(TEXT.FPS_ACTIVE_DEFAULT, lim)
+        end
+    else
+        local reason = tostring(status.fps_reason or "")
+        if reason == "waiting_game" or reason == "init" or reason == "" then
+            line = TEXT.FPS_WAITING
+        elseif reason == "unsupported_platform" then
+            line = TEXT.FPS_UNSUPPORTED
+        else
+            line = string.format(TEXT.FPS_FAILED, reason)
+        end
+    end
+    return TEXT.FPS_TIP_BASE .. TEXT.STATUS_PREFIX .. line
 end
 
 -- Warm up cache at mod init so opening OptionsScreen immediately reflects persisted choices.
@@ -323,6 +406,13 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
         { text = TEXT.OFF, data = false },
         { text = TEXT.ON, data = true },
     }
+    local fps_options = {}
+    for _, v in ipairs(FPS_PRESETS) do
+        table.insert(fps_options, {
+            text = (v == 0) and TEXT.FPS_UNLIMITED or string.format("%d FPS", v),
+            data = v,
+        })
+    end
 
     local graphicsroot = self.grid_graphics.parent
     local spinner_tooltip, spinner_tooltip_divider = FindGraphicsTooltipWidgets(graphicsroot, self.grid_graphics)
@@ -331,9 +421,12 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
     self.working.dst_native_batch_mode = cached_batch_mode
     self.options.dst_native_anim_interp = cached_anim_interp
     self.working.dst_native_anim_interp = cached_anim_interp
+    self.options.dst_native_fps_limit = cached_fps_limit
+    self.working.dst_native_fps_limit = cached_fps_limit
 
     self._dst_native_user_edited_batch = false
     self._dst_native_user_edited_anim = false
+    self._dst_native_user_edited_fps = false
 
     local batch_row, batch_spinner = CreateNativeOptionSpinner(
         TEXT.BATCH_LABEL,
@@ -353,10 +446,29 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
     self._dstNativeAnimInterpRow = anim_row
     self.dstNativeAnimInterpSpinner = anim_spinner
 
+    local fps_row, fps_spinner = CreateNativeOptionSpinner(
+        TEXT.FPS_LABEL,
+        fps_options,
+        BuildFpsTooltip(cached_status, cached_status_alive),
+        spinner_tooltip,
+        spinner_tooltip_divider)
+    self._dstNativeFpsLimitRow = fps_row
+    self.dstNativeFpsLimitSpinner = fps_spinner
+
     local function RefreshLiveTooltipIfFocused(row)
         if spinner_tooltip ~= nil and row ~= nil and (row.focus or (row.bg and row.bg.focus) or (row.spinner and row.spinner.focus)) then
             spinner_tooltip:SetString(row.tooltip_text or "")
         end
+    end
+
+    local function FindFpsOptionIndex(val)
+        local norm = NormalizeFpsLimit(val)
+        for i, opt in ipairs(fps_options) do
+            if opt.data == norm then
+                return i
+            end
+        end
+        return #fps_options
     end
 
     local function SyncSpinnersFromWorking(update_defaults)
@@ -379,6 +491,16 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
             anim_spinner:SetHasModification(
                 anim_spinner.default_index ~= nil and anim_spinner:GetSelectedIndex() ~= anim_spinner.default_index)
         end
+
+        local f_idx = FindFpsOptionIndex(self.working.dst_native_fps_limit)
+        fps_spinner:SetSelectedIndex(f_idx)
+        if update_defaults then
+            fps_spinner.default_index = f_idx
+        end
+        if fps_spinner.SetHasModification then
+            fps_spinner:SetHasModification(
+                fps_spinner.default_index ~= nil and fps_spinner:GetSelectedIndex() ~= fps_spinner.default_index)
+        end
     end
 
     batch_spinner.OnChanged = function(_, data)
@@ -399,18 +521,31 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
         self:UpdateMenu()
     end
 
+    fps_spinner.OnChanged = function(_, data)
+        self._dst_native_user_edited_fps = true
+        self.working.dst_native_fps_limit = data
+        if fps_spinner.SetHasModification then
+            fps_spinner:SetHasModification(fps_spinner:GetSelectedIndex() ~= fps_spinner.default_index)
+        end
+        self:UpdateMenu()
+    end
+
     batch_spinner:EnablePendingModificationBackground()
     anim_spinner:EnablePendingModificationBackground()
+    fps_spinner:EnablePendingModificationBackground()
     SyncSpinnersFromWorking(true)
 
     table.insert(self.right_spinners_graphics, batch_spinner)
     local batch_grid_row = #self.right_spinners_graphics
     table.insert(self.right_spinners_graphics, anim_spinner)
     local anim_grid_row = #self.right_spinners_graphics
+    table.insert(self.right_spinners_graphics, fps_spinner)
+    local fps_grid_row = #self.right_spinners_graphics
 
-    EnsureGridRows(self.grid_graphics, anim_grid_row)
+    EnsureGridRows(self.grid_graphics, fps_grid_row)
     self.grid_graphics:AddItem(batch_row, 2, batch_grid_row)
     self.grid_graphics:AddItem(anim_row, 2, anim_grid_row)
+    self.grid_graphics:AddItem(fps_row, 2, fps_grid_row)
 
     if self._DoFocusHookups then
         self:_DoFocusHookups()
@@ -424,9 +559,10 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
 
     local orig_Save = self.Save
     self.Save = function(scr, cb)
-        SaveSettings(scr.working.dst_native_batch_mode, scr.working.dst_native_anim_interp)
+        SaveSettings(scr.working.dst_native_batch_mode, scr.working.dst_native_anim_interp, scr.working.dst_native_fps_limit)
         scr._dst_native_user_edited_batch = false
         scr._dst_native_user_edited_anim = false
+        scr._dst_native_user_edited_fps = false
         batch_spinner.default_index = batch_spinner:GetSelectedIndex()
         if batch_spinner.SetHasModification then
             batch_spinner:SetHasModification(false)
@@ -435,19 +571,25 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
         if anim_spinner.SetHasModification then
             anim_spinner:SetHasModification(false)
         end
+        fps_spinner.default_index = fps_spinner:GetSelectedIndex()
+        if fps_spinner.SetHasModification then
+            fps_spinner:SetHasModification(false)
+        end
         return orig_Save(scr, cb)
     end
 
     local function RefreshFromDisk(hydrate_unmodified)
-        LoadSettingsAndStatus(function(batch_mode, anim_interp, status, alive)
+        LoadSettingsAndStatus(function(batch_mode, anim_interp, fps_limit, status, alive)
             if not self.inst or not self.inst:IsValid() then
                 return
             end
 
             batch_row.tooltip_text = BuildBatchTooltip(status, alive)
             anim_row.tooltip_text = BuildAnimTooltip(status, alive)
+            fps_row.tooltip_text = BuildFpsTooltip(status, alive)
             RefreshLiveTooltipIfFocused(batch_row)
             RefreshLiveTooltipIfFocused(anim_row)
+            RefreshLiveTooltipIfFocused(fps_row)
 
             if hydrate_unmodified then
                 local changed_clean_state = false
@@ -459,6 +601,11 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
                 if not self._dst_native_user_edited_anim and self.working.dst_native_anim_interp ~= anim_interp then
                     self.options.dst_native_anim_interp = anim_interp
                     self.working.dst_native_anim_interp = anim_interp
+                    changed_clean_state = true
+                end
+                if not self._dst_native_user_edited_fps and self.working.dst_native_fps_limit ~= fps_limit then
+                    self.options.dst_native_fps_limit = fps_limit
+                    self.working.dst_native_fps_limit = fps_limit
                     changed_clean_state = true
                 end
                 if changed_clean_state then

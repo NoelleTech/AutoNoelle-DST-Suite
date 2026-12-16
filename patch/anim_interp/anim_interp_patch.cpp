@@ -1,4 +1,5 @@
 #include "anim_interp_math.h"
+#include "anim_interp_win64_resolver.h"
 #include "../../platform/binary_hook.h"
 #include "../../platform/plugin_api.h"
 
@@ -96,25 +97,67 @@ void PollHotToggleSetting(bool log_changes = true) {
     }
 }
 
-#if defined(__APPLE__) && defined(__x86_64__)
+#if (defined(__APPLE__) && defined(__x86_64__)) || (defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__)))
 
 using namespace dst::anim_interp;
+
+#if defined(__APPLE__) && defined(__x86_64__)
+AnimOffsets g_off = {
+    0x18,  // anim_state_entity
+    0x28,  // anim_state_cur_time
+    0x2c,  // anim_state_delta_mult
+    0x90,  // anim_state_loop_mode
+    0x99,  // anim_state_paused
+    0xf0,  // anim_state_anim_inst
+    0x128, // anim_state_animate_while_paused
+    0xb8,  // entity_sim
+    0x184, // entity_is_paused
+    0x110, // anim_inst_time
+    0xb0,  // render_node_anim
+    0xc0,  // render_node_mode
+    0xc4,  // render_node_time
+    0x44,  // sim_time_scale
+    0x0,   // sim_tick (unused on macOS)
+    0x278, // sim_accum
+};
+#else
+// Populated dynamically at startup by ResolveWin64Layout() before any vtable hook is installed.
+AnimOffsets g_off{};
+#endif
 
 using PFN_AnimState_Update = void (*)(void* self, float tick_dt);
 using PFN_AnimInstance_QueueRender = void (*)(void* anim_inst, void* scene, void* render_list);
 using PFN_AnimRenderNode_Render = void (*)(void* node, void* ctx);
+#if defined(_WIN32)
+using PFN_Sim_Dtor = void* (*)(void* self, unsigned int flags);
+#else
 using PFN_Sim_Dtor = void (*)(void* self);
+#endif
 
 PFN_AnimState_Update g_orig_Update = nullptr;
 PFN_AnimInstance_QueueRender g_orig_QueueRender = nullptr;
 PFN_AnimRenderNode_Render g_orig_Render = nullptr;
 PFN_Sim_Dtor g_orig_SimDtor[4] = {};
+#if defined(_WIN32)
+intptr_t g_sim_dtor_adj[4] = {};
+#endif
 
 std::atomic<const uint8_t*> g_active_sim{nullptr};
 bool g_sim_dtor_hooked = false;
 float g_sim_tick_dt = 1.0f / 30.0f;
 float g_frame_subtick = 0.0f;
 
+#if defined(_WIN32)
+template <int Idx>
+void* Hook_Sim_Dtor(void* self, unsigned int flags) {
+    const uint8_t* actual_sim = self ? (reinterpret_cast<const uint8_t*>(self) - g_sim_dtor_adj[Idx]) : nullptr;
+    if (actual_sim && g_active_sim.load(std::memory_order_acquire) == actual_sim) {
+        g_active_sim.store(nullptr, std::memory_order_release);
+        g_sim_sync_active.store(false, std::memory_order_relaxed);
+    }
+    return g_orig_SimDtor[Idx] ? g_orig_SimDtor[Idx](self, flags) : self;
+}
+#else
 template <int Idx>
 void Hook_Sim_Dtor(void* self) {
     if (g_active_sim.load(std::memory_order_acquire) == self) {
@@ -125,10 +168,15 @@ void Hook_Sim_Dtor(void* self) {
         g_orig_SimDtor[Idx](self);
     }
 }
+#endif
 
 ActiveAnimTable g_active_anims;
 uint64_t g_last_counted_sim_frame = UINT64_MAX;
 uint32_t g_sim_tick_seq = 0;
+#if defined(_WIN32)
+const uint8_t* g_last_tick_sim = nullptr;
+uint32_t g_last_sim_tick_val = UINT32_MAX;
+#endif
 
 uint64_t g_last_wall_clock_frame = UINT64_MAX;
 bool g_has_wall_clock = false;
@@ -136,8 +184,36 @@ std::chrono::steady_clock::time_point g_last_wall_clock_time;
 
 void Hook_AnimState_Update(void* self, float tick_dt) {
     const uint64_t frame = g_render_frame.load(std::memory_order_relaxed);
+    const auto* p = reinterpret_cast<const uint8_t*>(self);
+    const uint8_t* sim_for_tick = nullptr;
+    if (g_sim_dtor_hooked && p) {
+        const uint8_t* ent_pre = *reinterpret_cast<const uint8_t* const*>(p + g_off.anim_state_entity);
+        if (ent_pre) {
+            sim_for_tick = *reinterpret_cast<const uint8_t* const*>(ent_pre + g_off.entity_sim);
+            if (sim_for_tick) {
+                g_active_sim.store(sim_for_tick, std::memory_order_release);
+            }
+        }
+    }
+
+    bool is_new_sim_tick = false;
+#if defined(_WIN32)
+    if (sim_for_tick != nullptr) {
+        const uint32_t sim_tick = *reinterpret_cast<const uint32_t*>(sim_for_tick + g_off.sim_tick);
+        if (sim_for_tick != g_last_tick_sim || sim_tick != g_last_sim_tick_val) {
+            g_last_tick_sim = sim_for_tick;
+            g_last_sim_tick_val = sim_tick;
+            g_last_counted_sim_frame = frame;
+            is_new_sim_tick = true;
+        }
+    } else
+#endif
     if (frame != g_last_counted_sim_frame) {
         g_last_counted_sim_frame = frame;
+        is_new_sim_tick = true;
+    }
+
+    if (is_new_sim_tick) {
         if (std::isfinite(tick_dt) && tick_dt >= 0.001f && tick_dt <= 0.25f) {
             g_sim_tick_dt = tick_dt;
         }
@@ -151,17 +227,16 @@ void Hook_AnimState_Update(void* self, float tick_dt) {
         g_clock.OnSimTick(frame, tick_dt);
     }
 
-    const auto* p = reinterpret_cast<const uint8_t*>(self);
-    const float cur_time_before = self ? *reinterpret_cast<const float*>(p + 0x28) : 0.0f;
+    const float cur_time_before = self ? *reinterpret_cast<const float*>(p + g_off.anim_state_cur_time) : 0.0f;
 
     if (g_orig_Update) {
         g_orig_Update(self, tick_dt);
     }
 
-    if (g_sim_dtor_hooked && self) {
-        const uint8_t* entity = *reinterpret_cast<const uint8_t* const*>(p + 0x18);
+    if (g_sim_dtor_hooked && self && !sim_for_tick) {
+        const uint8_t* entity = *reinterpret_cast<const uint8_t* const*>(p + g_off.anim_state_entity);
         if (entity) {
-            const uint8_t* sim = *reinterpret_cast<const uint8_t* const*>(entity + 0xb8);
+            const uint8_t* sim = *reinterpret_cast<const uint8_t* const*>(entity + g_off.entity_sim);
             if (sim) {
                 g_active_sim.store(sim, std::memory_order_release);
             }
@@ -172,26 +247,26 @@ void Hook_AnimState_Update(void* self, float tick_dt) {
         return;
     }
 
-    const float cur_time_after = *reinterpret_cast<const float*>(p + 0x28);
+    const float cur_time_after = *reinterpret_cast<const float*>(p + g_off.anim_state_cur_time);
     if (cur_time_after == cur_time_before) {
         return;
     }
-    const uint8_t* entity = *reinterpret_cast<const uint8_t* const*>(p + 0x18);
-    if (entity && *(entity + 0x184) != 0) {
+    const uint8_t* entity = *reinterpret_cast<const uint8_t* const*>(p + g_off.anim_state_entity);
+    if (entity && *(entity + g_off.entity_is_paused) != 0) {
         return; // entity->m_isPaused
     }
-    if (*(p + 0x99) != 0 || *(p + 0x128) != 0) {
+    if (*(p + g_off.anim_state_paused) != 0 || *(p + g_off.anim_state_animate_while_paused) != 0) {
         return; // m_paused || m_animateWhilePaused
     }
-    const int32_t loop_mode = *reinterpret_cast<const int32_t*>(p + 0x90);
+    const int32_t loop_mode = *reinterpret_cast<const int32_t*>(p + g_off.anim_state_loop_mode);
     if (loop_mode == 2) {
         return; // Percent-driven animation
     }
-    const float delta_mult = *reinterpret_cast<const float*>(p + 0x2c);
+    const float delta_mult = *reinterpret_cast<const float*>(p + g_off.anim_state_delta_mult);
     if (delta_mult == 0.0f) {
         return;
     }
-    void* anim_inst = *reinterpret_cast<void* const*>(p + 0xf0);
+    void* anim_inst = *reinterpret_cast<void* const*>(p + g_off.anim_state_anim_inst);
     if (!anim_inst) {
         return;
     }
@@ -213,17 +288,29 @@ void Hook_AnimInstance_QueueRender(void* anim_inst, void* scene, void* render_li
     if (!g_orig_QueueRender) return;
 
     const uint64_t frame = g_render_frame.load(std::memory_order_relaxed);
-    if (frame != g_last_wall_clock_frame) {
-        g_last_wall_clock_frame = frame;
-        const uint8_t* sim = g_sim_dtor_hooked ? g_active_sim.load(std::memory_order_acquire) : nullptr;
-        if (sim != nullptr) {
-            const float raw_accum = *reinterpret_cast<const float*>(sim + 0x278);
-            const float time_scale = *reinterpret_cast<const float*>(sim + 0x44);
+    const uint8_t* sim = g_sim_dtor_hooked ? g_active_sim.load(std::memory_order_acquire) : nullptr;
+    float subtick = g_frame_subtick;
+
+    if (sim != nullptr) {
+        // Read live Sim::m_simAccum directly (L1-hot float) so Threaded Renderer never reuses a stale frame's subtick.
+        const float raw_accum = *reinterpret_cast<const float*>(sim + g_off.sim_accum);
+        subtick = ClampSimAccumToSubtick(raw_accum, g_sim_tick_dt);
+        if (frame != g_last_wall_clock_frame) {
+            g_last_wall_clock_frame = frame;
+            g_frame_subtick = subtick;
+            const float time_scale = *reinterpret_cast<const float*>(sim + g_off.sim_time_scale);
             const float ts_safe = std::isfinite(time_scale) ? time_scale : 1.0f;
             g_frame_time_scale_x100.store(static_cast<int>(ts_safe * 100.0f + 0.5f), std::memory_order_relaxed);
             g_sim_sync_active.store(true, std::memory_order_relaxed);
-            g_frame_subtick = ClampSimAccumToSubtick(raw_accum, g_sim_tick_dt);
-        } else if (!g_sim_dtor_hooked) {
+            if (subtick > 0.0001f) {
+                g_stats_nz_subtick_frames.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t ms_x100 = static_cast<uint64_t>(subtick * 100000.0f + 0.5f);
+                g_stats_subtick_ms_sum_x100.fetch_add(ms_x100, std::memory_order_relaxed);
+            }
+        }
+    } else if (frame != g_last_wall_clock_frame) {
+        g_last_wall_clock_frame = frame;
+        if (!g_sim_dtor_hooked) {
             const auto now = std::chrono::steady_clock::now();
             float wall_dt = 1.0f / 60.0f;
             if (g_has_wall_clock) {
@@ -240,19 +327,19 @@ void Hook_AnimInstance_QueueRender(void* anim_inst, void* scene, void* render_li
             g_frame_time_scale_x100.store(100, std::memory_order_relaxed);
             g_frame_subtick = 0.0f;
         }
+        subtick = g_frame_subtick;
 
-        if (g_frame_subtick > 0.0001f) {
+        if (subtick > 0.0001f) {
             g_stats_nz_subtick_frames.fetch_add(1, std::memory_order_relaxed);
-            const uint64_t ms_x100 = static_cast<uint64_t>(g_frame_subtick * 100000.0f + 0.5f);
+            const uint64_t ms_x100 = static_cast<uint64_t>(subtick * 100000.0f + 0.5f);
             g_stats_subtick_ms_sum_x100.fetch_add(ms_x100, std::memory_order_relaxed);
         }
     }
 
-    const float subtick = g_frame_subtick;
     if (g_enabled.load(std::memory_order_relaxed) && subtick > 0.0001f && anim_inst) {
         float delta_mult = 0.0f;
         if (g_active_anims.Lookup(reinterpret_cast<uintptr_t>(anim_inst), g_sim_tick_seq, delta_mult)) {
-            float* time_ptr = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(anim_inst) + 0x110);
+            float* time_ptr = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(anim_inst) + g_off.anim_inst_time);
             const float orig_time = *time_ptr;
             TimeRestoreGuard guard{time_ptr, orig_time};
             *time_ptr = orig_time + subtick * delta_mult;
@@ -295,9 +382,9 @@ void Hook_AnimRenderNode_Render(void* node, void* ctx) {
     }
 
     const auto* p = reinterpret_cast<const uint8_t*>(node);
-    const DstAnimation* orig_anim = *reinterpret_cast<const DstAnimation* const*>(p + 0xb0);
-    const int32_t mode = *reinterpret_cast<const int32_t*>(p + 0xc0);
-    const float time = *reinterpret_cast<const float*>(p + 0xc4);
+    const DstAnimation* orig_anim = *reinterpret_cast<const DstAnimation* const*>(p + g_off.render_node_anim);
+    const int32_t mode = *reinterpret_cast<const int32_t*>(p + g_off.render_node_mode);
+    const float time = *reinterpret_cast<const float*>(p + g_off.render_node_time);
 
     if (orig_anim && orig_anim->frames && orig_anim->num_frames > 1u && orig_anim->fps > 0.0f) {
         const FramePair fp = ComputeFramePair(orig_anim->num_frames, orig_anim->fps, mode, time);
@@ -335,6 +422,7 @@ void Hook_AnimRenderNode_Render(void* node, void* ctx) {
     g_orig_Render(node, ctx);
 }
 
+#if defined(__APPLE__) && defined(__x86_64__)
 bool InstallMacOSVtableHooks() {
     using namespace dst::binary_hook;
 
@@ -518,8 +606,142 @@ bool InstallMacOSVtableHooks() {
               installed, expected, fn_render, fn_queue_render, queue_slot_count, fn_update, g_sim_dtor_hooked ? 1 : 0);
     return true;
 }
+#else
+bool InstallWin64VtableHooks() {
+    using namespace dst::binary_hook;
 
-#endif // __APPLE__ && __x86_64__
+    g_hooks_expected.store(4, std::memory_order_relaxed);
+
+    ImageSection text_sec{};
+    ImageSection rdata_sec{};
+    ImageSection data_sec{};
+    if (!GetMainTextSection(text_sec) || !GetMainVtableSection(rdata_sec) || !GetMainDataSection(data_sec)) {
+        PluginLog("[DSTAnimInterp] Failed to locate PE .text/.rdata/.data sections");
+        return false;
+    }
+
+    const SectionView text_view{text_sec.base, reinterpret_cast<uint64_t>(text_sec.base), text_sec.size};
+    const SectionView rdata_view{rdata_sec.base, reinterpret_cast<uint64_t>(rdata_sec.base), rdata_sec.size};
+    const SectionView data_view{data_sec.base, reinterpret_cast<uint64_t>(data_sec.base), data_sec.size};
+
+    Win64ResolvedLayout resolved{};
+    if (!ResolveWin64Layout(text_view, rdata_view, data_view, resolved)) {
+        PluginLog("[DSTAnimInterp] Win64 dynamic resolution failed: %s (render=%zu queue=%zu update=%zu)",
+                  resolved.error.c_str(), resolved.render_matches, resolved.queue_matches, resolved.update_matches);
+        return false;
+    }
+
+    g_off = resolved.offsets;
+    PluginLog("[DSTAnimInterp] Resolved Win64 offsets dynamically: AS(ent=+0x%zx time=+0x%zx mult=+0x%zx mode=+0x%zx paused=+0x%zx inst=+0x%zx awp=+0x%zx) Ent(sim=+0x%zx paused=+0x%zx) Inst(time=+0x%zx) Node(anim=+0x%zx mode=+0x%zx time=+0x%zx) Sim(ts=+0x%zx tick=+0x%zx accum=+0x%zx) ctor_vt=%d dur_ok=%d",
+              g_off.anim_state_entity,
+              g_off.anim_state_cur_time,
+              g_off.anim_state_delta_mult,
+              g_off.anim_state_loop_mode,
+              g_off.anim_state_paused,
+              g_off.anim_state_anim_inst,
+              g_off.anim_state_animate_while_paused,
+              g_off.entity_sim,
+              g_off.entity_is_paused,
+              g_off.anim_inst_time,
+              g_off.render_node_anim,
+              g_off.render_node_mode,
+              g_off.render_node_time,
+              g_off.sim_time_scale,
+              g_off.sim_tick,
+              g_off.sim_accum,
+              resolved.render_ctor_vtable_matched ? 1 : 0,
+              resolved.anim_duration_layout_checked ? 1 : 0);
+
+    auto* slot_update = reinterpret_cast<void**>(static_cast<uintptr_t>(resolved.slot_update_va));
+    auto* slot_render = reinterpret_cast<void**>(static_cast<uintptr_t>(resolved.slot_render_va));
+
+    g_orig_Update = reinterpret_cast<PFN_AnimState_Update>(*slot_update);
+    g_orig_Render = reinterpret_cast<PFN_AnimRenderNode_Render>(*slot_render);
+    g_orig_QueueRender = reinterpret_cast<PFN_AnimInstance_QueueRender>(
+        *reinterpret_cast<void**>(static_cast<uintptr_t>(resolved.queue_slots_va[0])));
+
+    void* orig_render_ptr = nullptr;
+    void* orig_update_ptr = nullptr;
+    if (!PatchPointerSlot(slot_update, reinterpret_cast<void*>(&Hook_AnimState_Update), &orig_update_ptr) ||
+        !PatchPointerSlot(slot_render, reinterpret_cast<void*>(&Hook_AnimRenderNode_Render), &orig_render_ptr)) {
+        PluginLog("[DSTAnimInterp] Failed to patch Win64 Update/Render vtable slots");
+        return false;
+    }
+
+    void* orig_queue_ptr = nullptr;
+    for (size_t i = 0; i < resolved.queue_slot_count; ++i) {
+        auto* qslot = reinterpret_cast<void**>(static_cast<uintptr_t>(resolved.queue_slots_va[i]));
+        void* prev_ptr = nullptr;
+        if (!PatchPointerSlot(qslot, reinterpret_cast<void*>(&Hook_AnimInstance_QueueRender), &prev_ptr)) {
+            PluginLog("[DSTAnimInterp] Failed to patch Win64 QueueRender slot %zu", i);
+            return false;
+        }
+        if (!orig_queue_ptr) orig_queue_ptr = prev_ptr;
+    }
+
+    g_orig_Update = reinterpret_cast<PFN_AnimState_Update>(orig_update_ptr);
+    g_orig_QueueRender = reinterpret_cast<PFN_AnimInstance_QueueRender>(orig_queue_ptr);
+    g_orig_Render = reinterpret_cast<PFN_AnimRenderNode_Render>(orig_render_ptr);
+
+    int installed = 2 + static_cast<int>(resolved.queue_slot_count);
+    int expected = installed;
+
+    if (resolved.sim_sync_ok) {
+        expected += static_cast<int>(resolved.sim_slot_count * 2u);
+        void* dtor_hooks[4] = {
+            reinterpret_cast<void*>(&Hook_Sim_Dtor<0>),
+            reinterpret_cast<void*>(&Hook_Sim_Dtor<1>),
+            reinterpret_cast<void*>(&Hook_Sim_Dtor<2>),
+            reinterpret_cast<void*>(&Hook_Sim_Dtor<3>),
+        };
+        int dtor_patched = 0;
+        for (size_t i = 0; i < resolved.sim_slot_count; ++i) {
+            const size_t idx0 = i * 2u;
+            const size_t idx1 = i * 2u + 1u;
+            auto* thunk_slot = reinterpret_cast<void**>(static_cast<uintptr_t>(resolved.sim_thunk_slots_va[i]));
+            auto* primary_slot = reinterpret_cast<void**>(static_cast<uintptr_t>(resolved.sim_primary_slots_va[i]));
+
+            g_sim_dtor_adj[idx0] = resolved.sim_thunk_adj[i];
+            g_sim_dtor_adj[idx1] = 0;
+            g_orig_SimDtor[idx0] = reinterpret_cast<PFN_Sim_Dtor>(*thunk_slot);
+            g_orig_SimDtor[idx1] = reinterpret_cast<PFN_Sim_Dtor>(*primary_slot);
+
+            void* orig0 = nullptr;
+            void* orig1 = nullptr;
+            if (PatchPointerSlot(thunk_slot, dtor_hooks[idx0], &orig0) &&
+                PatchPointerSlot(primary_slot, dtor_hooks[idx1], &orig1)) {
+                g_orig_SimDtor[idx0] = reinterpret_cast<PFN_Sim_Dtor>(orig0);
+                g_orig_SimDtor[idx1] = reinterpret_cast<PFN_Sim_Dtor>(orig1);
+                dtor_patched += 2;
+            }
+        }
+        if (dtor_patched == static_cast<int>(resolved.sim_slot_count * 2u)) {
+            g_sim_dtor_hooked = true;
+            installed += dtor_patched;
+        } else {
+            PluginLog("[DSTAnimInterp] Failed to patch all Win64 Sim::~Sim slots; using wall-clock fallback");
+        }
+    } else {
+        PluginLog("[DSTAnimInterp] Win64 Sim sync unavailable (sim_v30=%zu); using wall-clock fallback",
+                  resolved.sim_v30_matches);
+    }
+
+    g_hooks_expected.store(expected, std::memory_order_relaxed);
+    g_hooks_installed.store(installed, std::memory_order_relaxed);
+
+    PluginLog("[DSTAnimInterp] Installed %d/%d Win64 .rdata vtable hooks (render=%p queue=%p x%zu update=%p sim_dtor=%d)",
+              installed,
+              expected,
+              reinterpret_cast<void*>(static_cast<uintptr_t>(resolved.fn_render_va)),
+              reinterpret_cast<void*>(static_cast<uintptr_t>(resolved.fn_queue_render_va)),
+              resolved.queue_slot_count,
+              reinterpret_cast<void*>(static_cast<uintptr_t>(resolved.fn_update_va)),
+              g_sim_dtor_hooked ? 1 : 0);
+    return true;
+}
+#endif
+
+#endif // (__APPLE__ && __x86_64__) || (_WIN32 && x64)
 
 } // namespace
 
@@ -542,8 +764,10 @@ DST_PLUGIN_EXPORT int DST_PLUGIN_CALL dst_plugin_init(const DstHostApi* host) {
 
 #if defined(__APPLE__) && defined(__x86_64__)
     return InstallMacOSVtableHooks() ? 1 : 0;
+#elif defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    return InstallWin64VtableHooks() ? 1 : 0;
 #else
-    PluginLog("[DSTAnimInterp] Windows vtable signatures not yet registered; enable failed");
+    PluginLog("[DSTAnimInterp] Architecture vtable signatures not yet registered; enable failed");
     return 0;
 #endif
 }

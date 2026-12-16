@@ -60,6 +60,10 @@ bool GetMainVtableSection(ImageSection& out) {
     return out.base != nullptr && out.size > 0;
 }
 
+bool GetMainDataSection(ImageSection& out) {
+    return GetMainVtableSection(out);
+}
+
 void* FindUniquePattern(const ImageSection& sec, const BytePattern& pat, size_t* out_match_count) {
     if (out_match_count) *out_match_count = 0;
     if (!sec.base || !pat.bytes || !pat.mask || pat.length == 0 || sec.size < pat.length) {

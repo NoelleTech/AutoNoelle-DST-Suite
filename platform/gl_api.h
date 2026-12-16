@@ -29,6 +29,9 @@
     #ifndef GL_STREAM_DRAW
         #define GL_STREAM_DRAW 0x88E0
     #endif
+    #ifndef GL_DYNAMIC_DRAW
+        #define GL_DYNAMIC_DRAW 0x88E8
+    #endif
     #ifndef GL_TEXTURE0
         #define GL_TEXTURE0 0x84C0
     #endif

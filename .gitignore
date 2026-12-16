@@ -1,4 +1,6 @@
 libdst_batch.dylib
 test_batch_math
+patch/libdst_batch.dylib
+patch/test_batch_math
 *.o
 .DS_Store

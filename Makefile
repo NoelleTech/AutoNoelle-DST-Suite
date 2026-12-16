@@ -3,18 +3,22 @@ ARCH := -arch x86_64
 CXXFLAGS := $(ARCH) -std=c++17 -O2 -Wall -Wextra -DGL_SILENCE_DEPRECATION
 LDFLAGS := $(ARCH) -shared -framework OpenGL -lobjc -Wl,-undefined,dynamic_lookup
 
+PATCH_DIR := patch
+DYLIB := $(PATCH_DIR)/libdst_batch.dylib
+TEST_BIN := $(PATCH_DIR)/test_batch_math
+
 .PHONY: all test clean
 
-all: libdst_batch.dylib test_batch_math
+all: $(DYLIB) $(TEST_BIN)
 
-libdst_batch.dylib: dst_batch.cpp
+$(DYLIB): $(PATCH_DIR)/dst_batch.cpp
 	$(CXX) $(CXXFLAGS) -fPIC $< -o $@ $(LDFLAGS)
 
-test_batch_math: test_batch_math.cpp
+$(TEST_BIN): $(PATCH_DIR)/test_batch_math.cpp
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-test: test_batch_math
-	./test_batch_math
+test: $(TEST_BIN)
+	./$(TEST_BIN)
 
 clean:
-	rm -f libdst_batch.dylib test_batch_math
+	rm -f $(DYLIB) $(TEST_BIN)

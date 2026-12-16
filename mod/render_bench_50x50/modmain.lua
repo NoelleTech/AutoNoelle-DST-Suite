@@ -108,6 +108,67 @@ local CREATURE_FACING = {
     kitcoon_savanna = 6,
 }
 
+local CREATURE_BANK = {
+    pigguard = "pigman",
+    moonpig = "pigman",
+    bunnyman = "manrabbit",
+    cozy_bunnyman = "manrabbit",
+    merm = "pigman",
+    mermguard = "pigman",
+    gingerbreadpig = "gingerbread_pigman",
+    warglet = "warg",
+    little_walrus = "walrus",
+    spider_warrior = "spider",
+    spider_dropper = "spider",
+    spider_healer = "spider",
+    firehound = "hound",
+    icehound = "hound",
+    mutatedhound = "hound",
+    clayhound = "hound",
+    hedgehound = "hound",
+    babybeefalo = "beefalo",
+    lightninggoat = "lightning_goat",
+    koalefant_summer = "koalefant",
+    koalefant_winter = "koalefant",
+    ticoon = "catcoon",
+    otter = "otter_basics",
+    teenbird = "smallbird",
+    robin = "crow",
+    robin_winter = "crow",
+    canary = "crow",
+    bird_mutant = "mutated_crow",
+    bird_mutant_spitter = "mutated_bird_spitter",
+    mutated_penguin = "penguin",
+    lunarfrog = "frog",
+    grassgekko = "grassgecko",
+    grassgator = "grass_gator",
+    birchnutdrake = "treedrake",
+    fruitdragon = "fruit_dragon",
+    killerbee = "bee",
+    beeguard = "bee_guard",
+    moonbutterfly = "butterfly",
+    friendlyfruitfly = "fruitfly",
+    lordfruitfly = "fruitfly",
+    mushgnome = "grotto_mushgnome",
+    monkey = "kiki",
+    powder_monkey = "monkey_small",
+    prime_mate = "monkey_medium",
+    snurtle = "slurtle",
+    knight_nightmare = "knight",
+    bishop_nightmare = "bishop",
+    rook_nightmare = "rook",
+    wobysmall = "pupington",
+    critter_puppy = "pupington",
+    critter_kitten = "kittington",
+    critter_lamb = "sheepington",
+    critter_dragonling = "dragonling",
+    critter_glomling = "glomling",
+    critter_perdling = "perdling",
+    critter_lunarmothling = "lunarmoth",
+    kitcoon_forest = "kitcoon",
+    kitcoon_savanna = "kitcoon",
+}
+
 local CREATURE_IDLE_ANIM = {
     pigman = "idle_loop",
     pigguard = "idle_loop",
@@ -323,6 +384,44 @@ local function PlaySafeIdleAnim(ent, preferred)
     return preferred or "idle"
 end
 
+local NOOP_FN = function() end
+local FALSE_FN = function() return false end
+local ZERO_FN = function() return 0 end
+local DUMMY_SG = {
+    currentstate = { name = "idle", tags = {} },
+    statemem = {},
+    mem = {},
+    tags = {},
+    HasStateTag = FALSE_FN,
+    HasAnyStateTag = FALSE_FN,
+    IsListeningForEvent = FALSE_FN,
+    PushEvent = NOOP_FN,
+    GoToState = NOOP_FN,
+    HandleEvent = NOOP_FN,
+    HandleEvents = NOOP_FN,
+    ClearBufferedEvents = NOOP_FN,
+    InNewState = FALSE_FN,
+    HasState = FALSE_FN,
+    PreviewAction = FALSE_FN,
+    StartAction = FALSE_FN,
+    PlayRandomAnim = NOOP_FN,
+    Update = NOOP_FN,
+    UpdateState = ZERO_FN,
+    Start = NOOP_FN,
+    Stop = NOOP_FN,
+    Pause = NOOP_FN,
+    Resume = NOOP_FN,
+    SetTimeout = NOOP_FN,
+    AddStateTag = NOOP_FN,
+    RemoveStateTag = NOOP_FN,
+    ClearBufferedAction = NOOP_FN,
+    ServerStateMatches = FALSE_FN,
+    FastForward = NOOP_FN,
+    GetDebugTable = function() return {} end,
+    GetTimeInState = ZERO_FN,
+    IsState = function(_, name) return name == "idle" end,
+}
+
 local function StripEntityAI(ent, kind)
     if ent == nil or not ent:IsValid() then
         return
@@ -340,6 +439,40 @@ local function StripEntityAI(ent, kind)
     ent.SetBrain = function() end
     ent.RestartBrain = function() end
     ent.brain = nil
+
+    ent.OnEntityWake = nil
+    ent.OnEntitySleep = nil
+    if ent._check_stuck_task ~= nil then
+        ent._check_stuck_task:Cancel()
+        ent._check_stuck_task = nil
+    end
+    if ent.StopAllWatchingWorldStates ~= nil then
+        ent:StopAllWatchingWorldStates()
+    end
+    if ent.CancelAllPendingTasks ~= nil then
+        ent:CancelAllPendingTasks()
+    end
+
+    if ent.components.playerprox ~= nil then
+        ent.components.playerprox:SetOnPlayerNear(nil)
+        ent.components.playerprox:SetOnPlayerFar(nil)
+        ent:RemoveComponent("playerprox")
+    end
+    if ent.components.vanish_on_sleep ~= nil then
+        ent:RemoveComponent("vanish_on_sleep")
+    end
+    if ent.components.timer ~= nil then
+        if ent.components.timer.timers ~= nil then
+            local timer_names = {}
+            for k in pairs(ent.components.timer.timers) do
+                table.insert(timer_names, k)
+            end
+            for _, k in ipairs(timer_names) do
+                ent.components.timer:StopTimer(k)
+            end
+        end
+        ent.components.timer.StartTimer = NOOP_FN
+    end
 
     if ent.pendingtasks ~= nil then
         local to_cancel = {}
@@ -383,6 +516,7 @@ local function StripEntityAI(ent, kind)
         if ent.ClearStateGraph ~= nil then
             ent:ClearStateGraph()
         end
+        ent.sg = DUMMY_SG
         ent.SetStateGraph = function() end
         ent.UpdateDomestication = function() end
 
@@ -423,6 +557,14 @@ local function StripEntityAI(ent, kind)
     ent:DoTaskInTime(0, function(inst)
         if not inst:IsValid() then
             return
+        end
+        if inst.components.playerprox ~= nil then
+            inst.components.playerprox:SetOnPlayerNear(nil)
+            inst.components.playerprox:SetOnPlayerFar(nil)
+            inst:RemoveComponent("playerprox")
+        end
+        if is_creature and inst.sg == nil then
+            inst.sg = DUMMY_SG
         end
         if inst.Physics ~= nil then
             inst.Physics:Stop()
@@ -1075,11 +1217,11 @@ local function BenchCaptureOriginals()
     if #BenchRunner.saved_creatures == 0 then
         local _, _, creatures = CollectBenchEntities()
         for _, ent in ipairs(creatures) do
-            local bank = ent.prefab
+            local bank = CREATURE_BANK[ent.prefab] or ent.prefab
             local build = ent.prefab
             if ent.AnimState ~= nil then
                 local ok_bank, b = GLOBAL.pcall(function() return ent.AnimState:GetCurrentBankName() end)
-                if ok_bank and b ~= nil and b ~= "" then
+                if ok_bank and b ~= nil and b ~= "" and b ~= "FROMNUM" then
                     bank = b
                 end
                 local ok_build, bd = GLOBAL.pcall(function() return ent.AnimState:GetBuild() end)
@@ -1202,6 +1344,110 @@ end
 local function BenchSafeReposition(mode)
     if GLOBAL.TheWorld ~= nil and GLOBAL.TheWorld.ismastersim then
         RepositionBenchEntities(mode)
+    end
+end
+
+local function BenchSetupMegabaseInterleaved()
+    local templates = {}
+    local seen_builds = {}
+    for _, item in ipairs(BenchRunner.saved_creatures) do
+        local bd = item.build or (item.ent ~= nil and item.ent.prefab) or nil
+        if bd ~= nil and not seen_builds[bd] then
+            seen_builds[bd] = true
+            table.insert(templates, {
+                bank = item.bank,
+                build = bd,
+                anim = item.anim,
+                facing = item.facing or 4,
+            })
+            if #templates >= 59 then
+                break
+            end
+        end
+    end
+
+    local primes = { 59, 53, 47, 43, 41, 37, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2, 1 }
+    local M = #templates
+    for _, p in ipairs(primes) do
+        if p <= #templates then
+            M = p
+            break
+        end
+    end
+    if M == 0 then
+        return
+    end
+    local step = (M == 17) and 19 or 17
+
+    local valid_creatures = {}
+    for _, item in ipairs(BenchRunner.saved_creatures) do
+        if item.ent ~= nil and item.ent:IsValid() then
+            table.insert(valid_creatures, item)
+        end
+    end
+
+    local buildings = CollectBenchEntities()
+    local b_by_prefab = {}
+    for _, b in ipairs(buildings) do
+        if b ~= nil and b:IsValid() and b.Transform ~= nil and b_by_prefab[b.prefab] == nil then
+            b_by_prefab[b.prefab] = b
+        end
+    end
+    local picked_buildings = {}
+    for i = 1, math.min(20, #BUILDING_PREFABS) do
+        local b = b_by_prefab[BUILDING_PREFABS[i]]
+        if b ~= nil then
+            table.insert(picked_buildings, b)
+        end
+    end
+
+    local building_at_slot = {}
+    for k, b in ipairs(picked_buildings) do
+        building_at_slot[(k - 1) * 48] = b
+    end
+
+    local cols = 40
+    local rows = 25
+    local spacing_x = 2.0
+    local spacing_z = 2.0
+    local origin_x = -39.0
+    local origin_z = 11.0
+    local total_needed = #valid_creatures + #picked_buildings
+    local c_idx = 1
+
+    for slot0 = 0, math.min(cols * rows - 1, total_needed + #picked_buildings) do
+        local col = slot0 % cols
+        local row = math.floor(slot0 / cols)
+        local x = origin_x + col * spacing_x
+        local z = origin_z + row * spacing_z
+
+        local b = building_at_slot[slot0]
+        if b ~= nil then
+            b.Transform:SetPosition(x, 0, z)
+        elseif c_idx <= #valid_creatures then
+            local item = valid_creatures[c_idx]
+            c_idx = c_idx + 1
+            local ent = item.ent
+            local tpl = templates[((row * step + col) % M) + 1]
+            ent:Show()
+            if ent.Transform ~= nil then
+                ApplyFacing(ent, tpl.facing)
+                if item.rot ~= nil then
+                    ent.Transform:SetRotation(item.rot)
+                end
+                ent.Transform:SetPosition(x, 0, z)
+            end
+            if ent.AnimState ~= nil then
+                ent.AnimState:Resume()
+                if tpl.bank ~= nil then
+                    ent.AnimState:SetBank(tpl.bank)
+                end
+                if tpl.build ~= nil then
+                    ent.AnimState:SetBuild(tpl.build)
+                end
+                PlaySafeIdleAnim(ent, tpl.anim)
+            end
+        end
     end
 end
 
@@ -1396,6 +1642,20 @@ local BENCH_SCENARIOS = {
             end
         end,
     },
+    {
+        name = "S9_megabase_interleaved",
+        warmup = 2.0,
+        duration = 4.0,
+        setup = function()
+            BenchSetFastAnims(true)
+            BenchSetupMegabaseInterleaved()
+            BenchSetCamera(0, 35, 65, 45)
+        end,
+        on_end = function()
+            BenchRestoreCreatures()
+            BenchSafeReposition("interleaved")
+        end,
+    },
 }
 
 local function BenchStartScenario(idx)
@@ -1463,6 +1723,7 @@ local function BenchEmitReport()
     fmt_delta("S4->S5 anim_paused", "S4_creatures_single_atlas", "S5_creatures_anim_paused")
     fmt_delta("S5->S6 hidden (render)", "S5_creatures_anim_paused", "S6_creatures_hidden")
     fmt_delta("S2->S7 fastanim_off", "S2_creatures_interleaved", "S7_creatures_fastanim_off")
+    fmt_delta("S2->S9 megabase_79tex", "S2_creatures_interleaved", "S9_megabase_interleaved")
 
     if GLOBAL.json ~= nil and GLOBAL.json.encode ~= nil then
         local ok_json, encoded = GLOBAL.pcall(function()

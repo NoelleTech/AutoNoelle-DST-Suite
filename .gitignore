@@ -1,0 +1,4 @@
+libdst_batch.dylib
+test_batch_math
+*.o
+.DS_Store

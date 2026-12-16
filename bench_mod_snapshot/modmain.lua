@@ -1,45 +1,158 @@
-local BUILDING_PREFABS = {
-    "researchlab",
-    "researchlab2",
-    "cookpot",
-    "icebox",
-    "treasurechest",
-    "firepit",
-    "tent",
-    "birdcage",
-    "homesign",
-    "lightning_rod",
+local BUILDING_PREFABS = { -- 100
+    "researchlab", "researchlab2", "researchlab3", "researchlab4", "cartographydesk", "sculptingtable", "tacklestation", "turfcraftingstation",
+    "bookstation", "seafaring_prototyper", "critterlab", "madscience_lab", "ancient_altar", "ancient_altar_broken", "moonbase", "carpentry_station",
+    "cookpot", "portablecookpot", "portableblender", "portablespicer", "icebox", "saltbox", "treasurechest", "dragonflychest",
+    "magician_chest", "fish_box", "mushroom_farm", "beebox", "meatrack", "compostingbin", "slow_farmplot", "fast_farmplot",
+    "birdcage", "wintersfeastoven", "table_winters_feast", "trophyscale_fish", "trophyscale_oversizedveggies", "saltlick", "campfire", "firepit",
+    "coldfire", "coldfirepit", "portablefirepit", "nightlight", "dragonflyfurnace", "mushroom_light", "mushroom_light2", "pigtorch",
+    "winterometer", "rainometer", "tent", "siestahut", "portabletent", "lightning_rod", "firesuppressor", "moondial",
+    "resurrectionstatue", "resurrectionstone", "townportal", "telebase", "sentryward", "wardrobe", "scarecrow", "sewing_mannequin",
+    "endtable", "homesign", "arrowsign_post", "minisign", "pottedfern", "succulent_potted", "beefalo_groomer", "punchingbag",
+    "sisturn", "mighty_gym", "pighouse", "rabbithouse", "mermhouse", "mermhouse_crafted", "mermwatchtower", "beehive",
+    "wasphive", "houndmound", "spiderden", "spiderden_2", "spiderden_3", "catcoonden", "tallbirdnest", "slurtlehole",
+    "monkeybarrel", "monkeyhut", "walrus_camp", "gravestone", "statueharp", "statuemaxwell", "statueglommer", "marblepillar",
+    "pigshrine", "ruins_statue_head", "ruins_statue_mage", "perdshrine",
 }
 
-local CREATURE_PREFABS = {
-    "pigman",
-    "beefalo",
-    "spider",
-    "hound",
-    "tallbird",
-    "merm",
-    "bunnyman",
-    "catcoon",
-    "frog",
-    "rabbit",
+local ITEM_PREFABS = { -- 300
+    "axe", "goldenaxe", "pickaxe", "goldenpickaxe", "shovel", "goldenshovel", "hammer", "pitchfork",
+    "razor", "torch", "lantern", "minerhat", "spear", "hambat", "tentaclespike", "nightsword",
+    "batbat", "ruins_bat", "glasscutter", "whip", "boomerang", "blowdart_pipe", "blowdart_fire", "blowdart_sleep",
+    "blowdart_yellow", "firestaff", "icestaff", "telestaff", "orangestaff", "greenstaff", "yellowstaff", "opalstaff",
+    "cane", "bugnet", "fishingrod", "umbrella", "grass_umbrella", "compass", "sewing_kit", "heatrock",
+    "trap", "birdtrap", "trap_teeth", "beemine", "gunpowder", "panflute", "onemanband", "horn",
+    "beef_bell", "featherfan", "perdfan", "minifan", "saddlehorn", "brush", "wateringcan", "premiumwateringcan",
+    "farm_hoe", "golden_farm_hoe", "multitool_axe_pickaxe", "trident", "staff_tornado", "nightstick", "armorgrass", "armorwood",
+    "armormarble", "armor_sanity", "armorruins", "armordragonfly", "armorslurper", "armorsnurtleshell", "armor_bramble", "backpack",
+    "piggyback", "krampus_sack", "icepack", "candybag", "seedpouch", "spicepack", "amulet", "blueamulet",
+    "purpleamulet", "orangeamulet", "greenamulet", "yellowamulet", "sweatervest", "trunkvest_summer", "trunkvest_winter", "reflectivevest",
+    "hawaiianshirt", "raincoat", "beargervest", "armorskeleton", "bedroll_straw", "bedroll_furry", "healingsalve", "bandage",
+    "lifeinjector", "reviver", "fertilizer", "compost", "cutgrass", "twigs", "log", "livinglog",
+    "driftwood_log", "rocks", "flint", "nitre", "goldnugget", "marble", "moonrocknugget", "thulecite",
+    "thulecite_pieces", "charcoal", "ash", "rope", "boards", "cutstone", "papyrus", "waxpaper",
+    "beeswax", "nightmarefuel", "purplegem", "bluegem", "redgem", "orangegem", "yellowgem", "greengem",
+    "opalpreciousgem", "gears", "silk", "spidergland", "spidereggsack", "houndstooth", "stinger", "honey",
+    "honeycomb", "pigskin", "manrabbit_tail", "beefalowool", "poop", "guano", "rottenegg", "spoiled_food",
+    "boneshard", "petals", "petals_evil", "foliage", "succulent_picked", "cutreeds", "lightbulb", "wormlight",
+    "wormlight_lesser", "glommerfuel", "glommerwings", "feather_crow", "feather_robin", "feather_robin_winter", "feather_canary", "tentaclespots",
+    "coontail", "slurtle_shellpieces", "slurtleslime", "slurper_pelt", "lightninggoathorn", "goose_feather", "dragon_scales", "bearger_fur",
+    "deerclops_eyeball", "walrus_tusk", "shroom_skin", "royal_jelly", "steelwool", "phlegm", "trunk_summer", "trunk_winter",
+    "meat", "cookedmeat", "meat_dried", "smallmeat", "cookedsmallmeat", "smallmeat_dried", "monstermeat", "cookedmonstermeat",
+    "monstermeat_dried", "drumstick", "drumstick_cooked", "froglegs", "froglegs_cooked", "batwing", "batwing_cooked", "bird_egg",
+    "bird_egg_cooked", "tallbirdegg", "tallbirdegg_cooked", "butter", "goatmilk", "ice", "transistor", "pinecone",
+    "acorn", "twiggy_nut", "marblebean", "butterflywings", "red_cap", "green_cap", "blue_cap", "batnosehat",
+    "beefalohat", "beehat", "blue_mushroomhat", "bushhat", "catcoonhat", "deserthat", "dragonbodyhat", "dragonheadhat",
+    "dragontailhat", "earmuffshat", "eyebrellahat", "featherhat", "flowerhat", "footballhat", "green_mushroomhat", "hivehat",
+    "icehat", "mask_ancient_architecthat", "mask_ancient_handmaidhat", "mask_ancient_masonhat", "mask_blacksmithhat", "mask_charlie_bosshat", "mask_dollbrokenhat", "mask_dollhat",
+    "mask_dollrepairedhat", "mask_foolhat", "mask_halfwithat", "mask_kinghat", "mask_mirrorhat", "mask_princesshat", "mask_queenhat", "mask_sagehat",
+    "mask_toadyhat", "mask_treehat", "molehat", "moon_mushroomhat", "nightcaphat", "pumpkinhat", "rabbithat", "rainhat",
+    "red_mushroomhat", "ruinshat", "salty_doghat", "scrap_monoclehat", "scraphat", "shadow_thrall_parasitehat", "skeletonhat", "slurtlehat",
+    "spiderhat", "strawhat", "tophat", "walrushat", "watermelonhat", "winterhat", "woodcarvedhat", "yoth_knighthat",
+    "butterflymuffin", "frogglebunwich", "taffy", "pumpkincookie", "stuffedeggplant", "fishsticks", "honeynuggets", "honeyham",
+    "dragonpie", "kabobs", "mandrakesoup", "baconeggs", "meatballs", "bonestew", "perogies", "turkeydinner",
+    "ratatouille", "jammypreserves", "fruitmedley", "fishtacos", "waffles", "monsterlasagna", "powcake", "unagi",
+    "wetgoop", "flowersalad", "icecream", "watermelonicle", "trailmix", "hotchili", "guacamole", "jellybean",
+    "vegstinger", "potatotornado", "mashedpotatoes", "asparagussoup",
+}
+
+local CREATURE_PREFABS = { -- 100
+    "pigman", "pigguard", "moonpig", "bunnyman", "cozy_bunnyman", "merm", "mermguard", "gingerbreadpig",
+    "krampus", "walrus", "spider", "spider_warrior", "spider_hider", "spider_spitter", "spider_dropper", "spider_moon",
+    "spider_healer", "spider_water", "hound", "firehound", "icehound", "mutatedhound", "clayhound", "hedgehound",
+    "warglet", "little_walrus", "beefalo", "babybeefalo", "lightninggoat", "koalefant_summer", "koalefant_winter", "deer",
+    "spat", "catcoon", "ticoon", "otter", "tallbird", "smallbird", "teenbird", "crow",
+    "robin", "robin_winter", "canary", "bird_mutant", "bird_mutant_spitter", "perd", "penguin", "mutated_penguin",
+    "buzzard", "frog", "lunarfrog", "rabbit", "carrat", "grassgekko", "grassgator", "birchnutdrake",
+    "fruitdragon", "lightcrab", "bee", "killerbee", "beeguard", "butterfly", "moonbutterfly", "mosquito",
+    "fruitfly", "friendlyfruitfly", "lordfruitfly", "lightflier", "bat", "dustmoth", "mushgnome", "molebat",
+    "monkey", "powder_monkey", "prime_mate", "polly_rogers", "slurtle", "snurtle", "slurper", "rocky",
+    "knight", "knight_nightmare", "bishop", "bishop_nightmare", "rook", "rook_nightmare", "lavae", "chester",
+    "hutch", "glommer", "wobysmall", "critter_puppy", "critter_kitten", "critter_lamb", "critter_dragonling", "critter_glomling",
+    "critter_perdling", "critter_lunarmothling", "kitcoon_forest", "kitcoon_savanna",
+}
+
+local CREATURE_FACING = {
+    crow = 2,
+    robin = 2,
+    robin_winter = 2,
+    canary = 2,
+    butterfly = 2,
+    moonbutterfly = 2,
+    warglet = 6,
+    beefalo = 6,
+    babybeefalo = 6,
+    koalefant_summer = 6,
+    koalefant_winter = 6,
+    deer = 6,
+    spat = 6,
+    otter = 6,
+    buzzard = 6,
+    carrat = 6,
+    grassgator = 6,
+    lightcrab = 6,
+    beeguard = 6,
+    bat = 6,
+    dustmoth = 6,
+    molebat = 6,
+    monkey = 6,
+    lavae = 6,
+    wobysmall = 6,
+    critter_puppy = 6,
+    critter_kitten = 6,
+    critter_lamb = 6,
+    critter_dragonling = 6,
+    critter_glomling = 6,
+    critter_perdling = 6,
+    critter_lunarmothling = 6,
+    kitcoon_forest = 6,
+    kitcoon_savanna = 6,
 }
 
 local CREATURE_IDLE_ANIM = {
     pigman = "idle_loop",
-    beefalo = "idle_loop",
-    spider = "idle",
-    hound = "idle",
-    tallbird = "idle",
-    merm = "idle_loop",
+    pigguard = "idle_loop",
+    moonpig = "idle_loop",
     bunnyman = "idle_loop",
+    cozy_bunnyman = "idle_loop",
+    merm = "idle_loop",
+    mermguard = "idle_loop",
+    beefalo = "idle_loop",
+    babybeefalo = "idle_loop",
+    lightninggoat = "idle_loop",
+    koalefant_summer = "idle_loop",
+    koalefant_winter = "idle_loop",
+    deer = "idle_loop",
+    spat = "idle_loop",
     catcoon = "idle_loop",
-    frog = "idle",
-    rabbit = "idle",
+    ticoon = "idle_loop",
+    grassgekko = "idle_loop",
+    grassgator = "idle_loop",
+    fruitdragon = "idle_loop",
+    mushgnome = "idle_loop",
+    monkey = "idle_loop",
+    slurper = "idle_loop",
+    rocky = "idle_loop",
+    hutch = "idle_loop",
+    glommer = "idle_loop",
+    critter_puppy = "idle_loop",
+    critter_kitten = "idle_loop",
+    critter_lamb = "idle_loop",
+    critter_dragonling = "idle_loop",
+    critter_glomling = "idle_loop",
+    critter_perdling = "idle_loop",
+    critter_lunarmothling = "idle_loop",
+    kitcoon_forest = "idle_loop",
+    kitcoon_savanna = "idle_loop",
 }
 
 local BUILDING_SET = {}
 for _, name in ipairs(BUILDING_PREFABS) do
     BUILDING_SET[name] = true
+end
+
+local ITEM_SET = {}
+for _, name in ipairs(ITEM_PREFABS) do
+    ITEM_SET[name] = true
 end
 
 local CREATURE_SET = {}
@@ -174,13 +287,52 @@ local function NeutralizeComponent(inst, comp)
     end
 end
 
-local function StripEntityAI(ent, is_creature)
+local function ApplyFacing(ent, facing)
+    if ent == nil or not ent:IsValid() or ent.Transform == nil then
+        return
+    end
+    if facing == 2 then
+        ent.Transform:SetTwoFaced()
+    elseif facing == 6 then
+        ent.Transform:SetSixFaced()
+    elseif facing == 8 then
+        ent.Transform:SetEightFaced()
+    elseif facing == 0 then
+        ent.Transform:SetNoFaced()
+    else
+        ent.Transform:SetFourFaced()
+    end
+end
+
+local function PlaySafeIdleAnim(ent, preferred)
+    if ent == nil or not ent:IsValid() or ent.AnimState == nil then
+        return preferred or "idle"
+    end
+    local tried = {}
+    local candidates = { preferred, "idle_loop", "idle", "idle_ground", "fly_loop", "hover", "walk_loop" }
+    for _, anim in ipairs(candidates) do
+        if anim ~= nil and anim ~= "" and not tried[anim] then
+            tried[anim] = true
+            ent.AnimState:PlayAnimation(anim, true)
+            local ok, is_cur = GLOBAL.pcall(function() return ent.AnimState:IsCurrentAnimation(anim) end)
+            if ok and is_cur then
+                return anim
+            end
+        end
+    end
+    return preferred or "idle"
+end
+
+local function StripEntityAI(ent, kind)
     if ent == nil or not ent:IsValid() then
         return
     end
 
+    local entity_kind = (kind == true and "creature") or (kind == false and "building") or kind or "building"
+    local is_creature = (entity_kind == "creature")
+
     ent:AddTag("render_bench_entity")
-    ent:AddTag(is_creature and "render_bench_creature" or "render_bench_building")
+    ent:AddTag("render_bench_" .. entity_kind)
 
     if ent.StopBrain ~= nil then
         ent:StopBrain()
@@ -189,26 +341,50 @@ local function StripEntityAI(ent, is_creature)
     ent.RestartBrain = function() end
     ent.brain = nil
 
+    if ent.pendingtasks ~= nil then
+        local to_cancel = {}
+        for task in pairs(ent.pendingtasks) do
+            table.insert(to_cancel, task)
+        end
+        for _, task in ipairs(to_cancel) do
+            task:Cancel()
+        end
+    end
+
+    for _, comp in pairs(ent.components) do
+        NeutralizeComponent(ent, comp)
+    end
+
+    if ent.components.fueled ~= nil then
+        ent.components.fueled:StopConsuming()
+    end
+    if ent.components.burnable ~= nil then
+        ent.components.burnable.canlight = false
+    end
+    if ent.components.perishable ~= nil and ent.components.perishable.StopPerishing ~= nil then
+        ent.components.perishable:StopPerishing()
+    end
+    if ent.components.childspawner ~= nil then
+        if ent.components.childspawner.StopSpawning ~= nil then
+            ent.components.childspawner:StopSpawning()
+        end
+        if ent.components.childspawner.StopRegen ~= nil then
+            ent.components.childspawner:StopRegen()
+        end
+    end
+    if ent.components.spawner ~= nil and ent.components.spawner.CancelSpawning ~= nil then
+        ent.components.spawner:CancelSpawning()
+    end
+    if ent.components.growable ~= nil and ent.components.growable.StopGrowing ~= nil then
+        ent.components.growable:StopGrowing()
+    end
+
     if is_creature then
         if ent.ClearStateGraph ~= nil then
             ent:ClearStateGraph()
         end
         ent.SetStateGraph = function() end
         ent.UpdateDomestication = function() end
-
-        if ent.pendingtasks ~= nil then
-            local to_cancel = {}
-            for task in pairs(ent.pendingtasks) do
-                table.insert(to_cancel, task)
-            end
-            for _, task in ipairs(to_cancel) do
-                task:Cancel()
-            end
-        end
-
-        for _, comp in pairs(ent.components) do
-            NeutralizeComponent(ent, comp)
-        end
 
         if ent.components.locomotor ~= nil then
             local loco = ent.components.locomotor
@@ -233,30 +409,15 @@ local function StripEntityAI(ent, is_creature)
         if ent.components.health ~= nil then
             ent.components.health:SetInvincible(true)
         end
-        if ent.Physics ~= nil then
-            ent.Physics:Stop()
-            ent.Physics:ClearCollisionMask()
-            ent.Physics:SetActive(false)
-        end
         if ent.AnimState ~= nil then
-            local idle_anim = CREATURE_IDLE_ANIM[ent.prefab] or "idle"
-            ent.AnimState:PlayAnimation(idle_anim, true)
+            PlaySafeIdleAnim(ent, CREATURE_IDLE_ANIM[ent.prefab])
         end
-    else
-        for _, comp in pairs(ent.components) do
-            NeutralizeComponent(ent, comp)
-        end
-        if ent.components.fueled ~= nil then
-            ent.components.fueled:StopConsuming()
-        end
-        if ent.components.burnable ~= nil then
-            ent.components.burnable.canlight = false
-        end
-        if ent.Physics ~= nil then
-            ent.Physics:Stop()
-            ent.Physics:ClearCollisionMask()
-            ent.Physics:SetActive(false)
-        end
+    end
+
+    if ent.Physics ~= nil then
+        ent.Physics:Stop()
+        ent.Physics:ClearCollisionMask()
+        ent.Physics:SetActive(false)
     end
 
     ent:DoTaskInTime(0, function(inst)
@@ -269,9 +430,9 @@ local function StripEntityAI(ent, is_creature)
             inst.Physics:SetActive(false)
         end
         if is_creature and inst.AnimState ~= nil then
-            local idle_anim = CREATURE_IDLE_ANIM[inst.prefab] or "idle"
-            if inst.AnimState:AnimDone() or not inst.AnimState:IsCurrentAnimation(idle_anim) then
-                inst.AnimState:PlayAnimation(idle_anim, true)
+            local preferred = CREATURE_IDLE_ANIM[inst.prefab] or "idle"
+            if inst.AnimState:AnimDone() or not inst.AnimState:IsCurrentAnimation(preferred) then
+                PlaySafeIdleAnim(inst, preferred)
             end
         end
     end)
@@ -286,30 +447,37 @@ local function GetSlotCoordinate(index_0, cols, spacing, origin_x, origin_z)
 end
 
 local function BuildBuildingPositions(mode)
-    local items = {}
-    if mode == "grouped" then
-        for _, prefab in ipairs(BUILDING_PREFABS) do
-            for _ = 1, 10 do
-                table.insert(items, prefab)
-            end
-        end
-    else
-        for rep = 1, 10 do
-            for _, prefab in ipairs(BUILDING_PREFABS) do
-                table.insert(items, prefab)
-            end
-        end
-    end
-
-    local spacing = (mode == "spread") and 8.0 or 3.5
+    local spacing = (mode == "spread") and 7.5 or 3.8
     local cols = 10
     local origin_x = -((cols - 1) * spacing) / 2
-    local origin_z = (mode == "spread") and -86.0 or -48.0
+    local origin_z = (mode == "spread") and -86.0 or -52.0
 
     local positions = {}
-    for i, prefab in ipairs(items) do
+    for i, prefab in ipairs(BUILDING_PREFABS) do
         local x, z = GetSlotCoordinate(i - 1, cols, spacing, origin_x, origin_z)
         table.insert(positions, { prefab = prefab, x = x, z = z })
+    end
+    return positions
+end
+
+local function BuildItemPositions(mode, b_plan)
+    local b_slots = b_plan or BuildBuildingPositions(mode)
+    local offsets = {
+        { -1.15, 1.05 },
+        {  0.00, 1.25 },
+        {  1.15, 1.05 },
+    }
+    local positions = {}
+    for i, prefab in ipairs(ITEM_PREFABS) do
+        local b_idx = math.floor((i - 1) / 3) + 1
+        local sub_idx = ((i - 1) % 3) + 1
+        local b = b_slots[b_idx] or b_slots[#b_slots]
+        local off = offsets[sub_idx]
+        table.insert(positions, {
+            prefab = prefab,
+            x = b.x + off[1],
+            z = b.z + off[2],
+        })
     end
     return positions
 end
@@ -318,12 +486,12 @@ local function BuildCreaturePositions(mode)
     local items = {}
     if mode == "grouped" then
         for _, prefab in ipairs(CREATURE_PREFABS) do
-            for _ = 1, 100 do
+            for _ = 1, 10 do
                 table.insert(items, prefab)
             end
         end
     else
-        for rep = 1, 100 do
+        for rep = 1, 10 do
             for _, prefab in ipairs(CREATURE_PREFABS) do
                 table.insert(items, prefab)
             end
@@ -354,6 +522,7 @@ end
 
 local function CollectBenchEntities()
     local buildings = {}
+    local items = {}
     local creatures = {}
     local total_ents = 0
 
@@ -362,13 +531,15 @@ local function CollectBenchEntities()
             total_ents = total_ents + 1
             if BUILDING_SET[ent.prefab] then
                 table.insert(buildings, ent)
+            elseif ITEM_SET[ent.prefab] then
+                table.insert(items, ent)
             elseif CREATURE_SET[ent.prefab] then
                 table.insert(creatures, ent)
             end
         end
     end
 
-    return buildings, creatures, total_ents
+    return buildings, items, creatures, total_ents
 end
 
 local function CountPlayableTiles()
@@ -390,11 +561,16 @@ local function CountPlayableTiles()
 end
 
 local function RepositionBenchEntities(mode)
-    local buildings, creatures = CollectBenchEntities()
+    local buildings, items, creatures = CollectBenchEntities()
     local by_prefab_b = {}
     for _, ent in ipairs(buildings) do
         by_prefab_b[ent.prefab] = by_prefab_b[ent.prefab] or {}
         table.insert(by_prefab_b[ent.prefab], ent)
+    end
+    local by_prefab_i = {}
+    for _, ent in ipairs(items) do
+        by_prefab_i[ent.prefab] = by_prefab_i[ent.prefab] or {}
+        table.insert(by_prefab_i[ent.prefab], ent)
     end
     local by_prefab_c = {}
     for _, ent in ipairs(creatures) do
@@ -411,6 +587,15 @@ local function RepositionBenchEntities(mode)
         end
     end
 
+    local i_plan = BuildItemPositions(mode, b_plan)
+    for _, slot in ipairs(i_plan) do
+        local list = by_prefab_i[slot.prefab]
+        if list and #list > 0 then
+            local ent = table.remove(list)
+            ent.Transform:SetPosition(slot.x, 0, slot.z)
+        end
+    end
+
     local c_plan = BuildCreaturePositions(mode)
     for _, slot in ipairs(c_plan) do
         local list = by_prefab_c[slot.prefab]
@@ -420,7 +605,19 @@ local function RepositionBenchEntities(mode)
         end
     end
 
-    return #buildings, #creatures
+    return #buildings, #items, #creatures
+end
+
+local function CountDistinctPrefabs(list)
+    local seen = {}
+    local n = 0
+    for _, ent in ipairs(list) do
+        if ent.prefab ~= nil and not seen[ent.prefab] then
+            seen[ent.prefab] = true
+            n = n + 1
+        end
+    end
+    return n
 end
 
 local function SpawnOrReattachBench()
@@ -429,64 +626,92 @@ local function SpawnOrReattachBench()
     end
 
     local mode = GetModConfigData("layout_mode") or "interleaved"
-    local existing_buildings, existing_creatures = CollectBenchEntities()
+    local existing_buildings, existing_items, existing_creatures = CollectBenchEntities()
+    local distinct_b = CountDistinctPrefabs(existing_buildings)
+    local distinct_i = CountDistinctPrefabs(existing_items)
+    local distinct_c = CountDistinctPrefabs(existing_creatures)
 
-    if #existing_buildings == 100 and #existing_creatures == 1000 then
+    if #existing_buildings == 100 and distinct_b == 100 and
+       #existing_items == 300 and distinct_i == 300 and
+       #existing_creatures == 1000 and distinct_c == 100 then
         for _, ent in ipairs(existing_buildings) do
-            StripEntityAI(ent, false)
+            StripEntityAI(ent, "building")
+        end
+        for _, ent in ipairs(existing_items) do
+            StripEntityAI(ent, "item")
         end
         for _, ent in ipairs(existing_creatures) do
-            StripEntityAI(ent, true)
+            StripEntityAI(ent, "creature")
         end
         RepositionBenchEntities(mode)
-        local _, _, total_ents = CollectBenchEntities()
+        local _, _, _, total_ents = CollectBenchEntities()
         local land_tiles = CountPlayableTiles()
         print(string.format(
-            "[RenderBench] Ready (reloaded & reset): buildings=%d, creatures=%d, total_ents=%d, land_tiles=%d, mode=%s",
-            #existing_buildings, #existing_creatures, total_ents, land_tiles, mode
+            "[RenderBench] Ready (reloaded & reset): buildings=%d, items=%d, creatures=%d, total_ents=%d, land_tiles=%d, mode=%s",
+            #existing_buildings, #existing_items, #existing_creatures, total_ents, land_tiles, mode
         ))
         return
     end
 
-    for _, ent in ipairs(existing_buildings) do
-        if ent:IsValid() then
-            ent:Remove()
+    local to_remove = {}
+    for _, ent in pairs(GLOBAL.Ents) do
+        if ent ~= nil and ent:IsValid() then
+            if ent:HasTag("render_bench_entity") or BUILDING_SET[ent.prefab] or ITEM_SET[ent.prefab] or CREATURE_SET[ent.prefab] then
+                table.insert(to_remove, ent)
+            end
         end
     end
-    for _, ent in ipairs(existing_creatures) do
+    for _, ent in ipairs(to_remove) do
         if ent:IsValid() then
             ent:Remove()
         end
     end
 
     local b_plan = BuildBuildingPositions(mode)
+    local i_plan = BuildItemPositions(mode, b_plan)
     local c_plan = BuildCreaturePositions(mode)
 
     local spawned_buildings = 0
     for _, slot in ipairs(b_plan) do
-        local ent = GLOBAL.SpawnPrefab(slot.prefab)
-        if ent ~= nil then
+        local ok, ent = GLOBAL.pcall(GLOBAL.SpawnPrefab, slot.prefab)
+        if ok and ent ~= nil then
             ent.Transform:SetPosition(slot.x, 0, slot.z)
-            StripEntityAI(ent, false)
+            StripEntityAI(ent, "building")
             spawned_buildings = spawned_buildings + 1
+        else
+            print("[RenderBench] Failed to spawn building: " .. tostring(slot.prefab))
+        end
+    end
+
+    local spawned_items = 0
+    for _, slot in ipairs(i_plan) do
+        local ok, ent = GLOBAL.pcall(GLOBAL.SpawnPrefab, slot.prefab)
+        if ok and ent ~= nil then
+            ent.Transform:SetPosition(slot.x, 0, slot.z)
+            StripEntityAI(ent, "item")
+            spawned_items = spawned_items + 1
+        else
+            print("[RenderBench] Failed to spawn item: " .. tostring(slot.prefab))
         end
     end
 
     local spawned_creatures = 0
     for _, slot in ipairs(c_plan) do
-        local ent = GLOBAL.SpawnPrefab(slot.prefab)
-        if ent ~= nil then
+        local ok, ent = GLOBAL.pcall(GLOBAL.SpawnPrefab, slot.prefab)
+        if ok and ent ~= nil then
             ent.Transform:SetPosition(slot.x, 0, slot.z)
-            StripEntityAI(ent, true)
+            StripEntityAI(ent, "creature")
             spawned_creatures = spawned_creatures + 1
+        else
+            print("[RenderBench] Failed to spawn creature: " .. tostring(slot.prefab))
         end
     end
 
-    local _, _, total_ents = CollectBenchEntities()
+    local _, _, _, total_ents = CollectBenchEntities()
     local land_tiles = CountPlayableTiles()
     print(string.format(
-        "[RenderBench] Ready: buildings=%d, creatures=%d, total_ents=%d, land_tiles=%d, mode=%s",
-        spawned_buildings, spawned_creatures, total_ents, land_tiles, mode
+        "[RenderBench] Ready: buildings=%d, items=%d, creatures=%d, total_ents=%d, land_tiles=%d, mode=%s",
+        spawned_buildings, spawned_items, spawned_creatures, total_ents, land_tiles, mode
     ))
 end
 
@@ -639,8 +864,9 @@ end)
 
 -- Console inspection & live benchmark commands
 GLOBAL.c_bench_stats = function()
-    local buildings, creatures, total_ents = CollectBenchEntities()
+    local buildings, items, creatures, total_ents = CollectBenchEntities()
     local b_counts = {}
+    local i_counts = {}
     local c_counts = {}
     local other_counts = {}
     local layer_counts = {}
@@ -667,10 +893,11 @@ GLOBAL.c_bench_stats = function()
     end
 
     for _, ent in ipairs(buildings) do inspect_ent(ent, b_counts) end
+    for _, ent in ipairs(items) do inspect_ent(ent, i_counts) end
     for _, ent in ipairs(creatures) do inspect_ent(ent, c_counts) end
 
     for _, ent in pairs(GLOBAL.Ents) do
-        if ent ~= nil and ent:IsValid() and not BUILDING_SET[ent.prefab] and not CREATURE_SET[ent.prefab] then
+        if ent ~= nil and ent:IsValid() and not BUILDING_SET[ent.prefab] and not ITEM_SET[ent.prefab] and not CREATURE_SET[ent.prefab] then
             local key = ent.prefab or ent.name or "<unnamed>"
             other_counts[key] = (other_counts[key] or 0) + 1
         end
@@ -695,8 +922,8 @@ GLOBAL.c_bench_stats = function()
     local season = GLOBAL.TheWorld and GLOBAL.TheWorld.state and GLOBAL.TheWorld.state.season or "unknown"
 
     print("=== [RenderBench Stats] ===")
-    print(string.format("FPS: %.2f | Total Ents: %d | Buildings: %d | Creatures: %d | Non-Bench Ents: %d",
-        fps, total_ents, #buildings, #creatures, total_ents - #buildings - #creatures))
+    print(string.format("FPS: %.2f | Total Ents: %d | Buildings: %d | Items: %d | Creatures: %d | Non-Bench Ents: %d",
+        fps, total_ents, #buildings, #items, #creatures, total_ents - #buildings - #items - #creatures))
     print(string.format("Map Grid: %dx%d | Playable Tiles: %d | Phase: %s | Season: %s", w, h, CountPlayableTiles(), tostring(phase), tostring(season)))
     print(string.format("Unique Anim Banks: %d | Unique Anim Builds: %d", unique_banks, unique_builds))
 
@@ -846,7 +1073,7 @@ end
 
 local function BenchCaptureOriginals()
     if #BenchRunner.saved_creatures == 0 then
-        local _, creatures = CollectBenchEntities()
+        local _, _, creatures = CollectBenchEntities()
         for _, ent in ipairs(creatures) do
             local bank = ent.prefab
             local build = ent.prefab
@@ -860,11 +1087,13 @@ local function BenchCaptureOriginals()
                     build = bd
                 end
             end
+            local safe_anim = PlaySafeIdleAnim(ent, CREATURE_IDLE_ANIM[ent.prefab])
             table.insert(BenchRunner.saved_creatures, {
                 ent = ent,
                 bank = bank,
                 build = build,
-                anim = CREATURE_IDLE_ANIM[ent.prefab] or "idle",
+                anim = safe_anim,
+                facing = CREATURE_FACING[ent.prefab] or 4,
                 rot = (ent.Transform ~= nil) and ent.Transform:GetRotation() or 0,
             })
         end
@@ -893,9 +1122,7 @@ local function BenchRestoreCreatures()
         if ent ~= nil and ent:IsValid() then
             ent:Show()
             if ent.Transform ~= nil then
-                if ent.prefab == "beefalo" then
-                    ent.Transform:SetSixFaced()
-                end
+                ApplyFacing(ent, item.facing)
                 if item.rot ~= nil then
                     ent.Transform:SetRotation(item.rot)
                 end
@@ -908,7 +1135,7 @@ local function BenchRestoreCreatures()
                 if item.build ~= nil then
                     ent.AnimState:SetBuild(item.build)
                 end
-                ent.AnimState:PlayAnimation(item.anim, true)
+                PlaySafeIdleAnim(ent, item.anim)
             end
         end
     end
@@ -996,7 +1223,7 @@ local BENCH_SCENARIOS = {
         setup = function()
             BenchSafeReposition("interleaved")
             BenchSetFastAnims(true)
-            BenchSetCamera(0, -32, 55, 45)
+            BenchSetCamera(0, -34, 58, 45)
         end,
     },
     {
@@ -1199,14 +1426,14 @@ local function BenchEmitReport()
     if GLOBAL.TheWorld ~= nil and GLOBAL.TheWorld.Map ~= nil then
         w, h = GLOBAL.TheWorld.Map:GetSize()
     end
-    local buildings, creatures, total_ents = CollectBenchEntities()
+    local buildings, items, creatures, total_ents = CollectBenchEntities()
 
     local lines = {}
     local timestamp = (GLOBAL.os ~= nil and GLOBAL.os.date ~= nil) and GLOBAL.os.date("%Y-%m-%d %H:%M:%S") or tostring(GLOBAL.GetTimeReal())
     table.insert(lines, "[BENCH_REPORT_BEGIN]")
     table.insert(lines, string.format(
-        "Platform: %s | Map: %dx%d (Playable=%d) | Buildings=%d | Creatures=%d | TotalEnts=%d | Time=%s",
-        tostring(GLOBAL.PLATFORM), w, h, CountPlayableTiles(), #buildings, #creatures, total_ents, timestamp
+        "Platform: %s | Map: %dx%d (Playable=%d) | Buildings=%d | Items=%d | Creatures=%d | TotalEnts=%d | Time=%s",
+        tostring(GLOBAL.PLATFORM), w, h, CountPlayableTiles(), #buildings, #items, #creatures, total_ents, timestamp
     ))
     table.insert(lines, "| Scenario | Avg FPS | Sim FPS | Avg ms | P50 ms | P95 ms | P99 ms | Max ms | Lua MB | Ents |")
     table.insert(lines, "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
@@ -1245,6 +1472,7 @@ local function BenchEmitReport()
                 map_height = h,
                 playable_tiles = CountPlayableTiles(),
                 buildings = #buildings,
+                items = #items,
                 creatures = #creatures,
                 total_ents = total_ents,
                 scenarios = results,

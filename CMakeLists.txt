@@ -14,6 +14,7 @@ set(CORE_BATCH_SOURCES
     platform/host.cpp
     patch/registry.cpp
     patch/batch/batch_patch.cpp
+    patch/engine_opt/engine_opt_patch.cpp
 )
 
 set(CORE_SOURCES

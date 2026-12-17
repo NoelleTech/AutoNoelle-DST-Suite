@@ -1,5 +1,6 @@
 #include "batch_patch.h"
 #include "v4_atlases.h"
+#include "../engine_opt/engine_opt_patch.h"
 #include "../../platform/config_parse.h"
 #include "../../platform/gl_api.h"
 #include "../../platform/host.h"
@@ -1720,6 +1721,7 @@ struct FrameStats {
     uint64_t path_lin_draws = 0;
     uint64_t path_idx_draws = 0;
     uint64_t path_gpu_draws = 0;
+    uint64_t path_eng_fast_draws = 0;
     uint64_t linear_batches_out = 0;
     uint64_t gpu_batches_out = 0;
     uint64_t unbatched_da = 0;
@@ -4506,6 +4508,280 @@ const char* GetCurrentModeName() {
     return ModeName(static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed)));
 }
 
+GLuint GetTrackedBoundVbo() {
+    return tl.vbo_synced ? tl.bound_vbo : 0;
+}
+
+GLuint GetTrackedBoundProgram() {
+    return tl.prog_synced ? tl.bound_program : 0;
+}
+
+bool IsStandardAnimVao0State() {
+    if (tl.bound_vao != 0) return false;
+    const AttribDesc& a = tl.vao0.attribs[0];
+    return a.enabled && a.ptr_synced && a.size == 4 && a.type == GL_FLOAT &&
+           a.normalized == GL_FALSE && a.stride == 16 && a.ptr == nullptr;
+}
+
+bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor, GLint first, GLsizei count) {
+    if (count <= 0 || first < 0 || !mw_rowmajor || gl_prog == 0 || gl_vbo == 0) return false;
+    if (tl.bound_vao != 0) return false;
+
+    const BatchMode bmode = tl.active_atlas_mode;
+    if (bmode == BatchMode::Off || bmode == BatchMode::Dxt5Atlas || bmode == BatchMode::RtAtlas) {
+        return false;
+    }
+
+    if (!tl.prog_synced || tl.bound_program != gl_prog) {
+        return false;
+    }
+    ProgramState* ps = tl.bound_ps;
+    if (!ps) {
+        ps = FindProgramState(gl_prog);
+        tl.bound_ps = ps;
+    }
+    if (!ps || (ps->kind != ShaderKind::Anim && ps->kind != ShaderKind::AnimBloom) ||
+        ps->gpu_prog.prog == 0 || ps->multi_tex_slots <= 0 || ps->orig_pos2d_uv_loc != 0) {
+        return false;
+    }
+
+    if (!IsStandardAnimVao0State()) {
+        return false;
+    }
+
+    if (!tl.gl_res_initialized) {
+        EnsureBatchGLResources();
+    }
+    if (!tl.gpu_xform_ready) {
+        return false;
+    }
+
+    ShadowBuffer* vbo_sb = FindShadowBufferFast(gl_vbo);
+    if (!vbo_sb || vbo_sb->mega_dynamic) {
+        return false;
+    }
+    if (vbo_sb->mega_gen != vbo_sb->data_gen || vbo_sb->mega_epoch != tl.mega_vbo_epoch) {
+        EnsureMegaVboResident(vbo_sb);
+    }
+    if (vbo_sb->mega_gen != vbo_sb->data_gen || vbo_sb->mega_epoch != tl.mega_vbo_epoch) {
+        return false;
+    }
+    const uint32_t gpu_v_first = static_cast<uint32_t>(first);
+    if (gpu_v_first + static_cast<uint32_t>(count) > vbo_sb->mega_vert_count) {
+        return false;
+    }
+
+    // Committed to direct zero-transpose GPU batch submit!
+    const bool profile_now = tl.profile_this_frame;
+    std::chrono::steady_clock::time_point t0;
+    uint64_t flush_ns_before = 0;
+    if (profile_now) {
+        t0 = std::chrono::steady_clock::now();
+        flush_ns_before = tl.stats.flush_cpu_ns;
+    }
+
+    tl.stats.total_gl_draws++;
+    tl.stats.anim_draws_in++;
+    tl.stats.kind_in[static_cast<int>(ps->kind)]++;
+
+    // Keep deferred VBO / VAO0 shadow state consistent for any later unbatched draw.
+    if (!tl.vbo_synced || tl.bound_vbo != gl_vbo) {
+        tl.bound_vbo = gl_vbo;
+        tl.vbo_synced = true;
+        tl.stats.suppressed_gl_calls++;
+    }
+    if (tl.vao0.attribs[0].vbo != gl_vbo) {
+        tl.vao0.attribs[0].vbo = gl_vbo;
+        tl.vao0.dirty_ptr_mask |= 1u;
+        tl.stats.suppressed_gl_calls++;
+    }
+
+    if (tl.deferred_state_mask != 0) {
+        FlushBatch(FlushReason::StateChange);
+    }
+
+    bool key_unchanged = false;
+    if (tl.batch_active && tl.batch_ps == ps && tl.batch_key_version == ps->batch_key_version) {
+        const int u3 = ps->sampler_unit[3];
+        const int u4 = ps->sampler_unit[4];
+        const GLuint t3 = (ps->b_sampler[3] >= 0 && u3 >= 0 && u3 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[u3] : 0;
+        const GLuint t4 = (ps->b_sampler[4] >= 0 && u4 >= 0 && u4 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[u4] : 0;
+        key_unchanged = (t3 == tl.batch_key.textures[3] && t4 == tl.batch_key.textures[4]);
+    }
+
+    BatchKey key;
+    if (!key_unchanged) {
+        FillBatchKey(key, ps, false);
+        if (tl.batch_active) {
+            if (!(tl.batch_key == key)) {
+                FlushBatch(ClassifyKeyDiff(tl.batch_key, key));
+            } else {
+                tl.batch_key_version = ps->batch_key_version;
+            }
+        }
+    }
+
+    if (tl.batch_active && !tl.batch_is_gpu) {
+        FlushBatch(FlushReason::StateChange);
+    }
+    if (tl.batch_active && tl.gpu_draws_count + 1u > MAX_GPU_BATCH_DRAWS) {
+        FlushBatch(FlushReason::Capacity);
+    }
+    if (tl.gpu_insts.size() < MAX_GPU_BATCH_DRAWS || tl.tex_slot_stamp.empty()) {
+        tl.EnsureScratchBuffers();
+    }
+
+    const int su0 = ps->sampler_unit[0];
+    const int su1 = ps->sampler_unit[1];
+    const int su5 = ps->sampler_unit[5];
+    const bool triple = ps->is_triple_atlas;
+    const GLuint draw_tex[3] = {
+        (su0 >= 0 && su0 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[su0] : 0,
+        (su1 >= 0 && su1 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[su1] : 0,
+        (triple && su5 >= 0 && su5 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[su5]
+                                                          : ((su1 >= 0 && su1 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[su1] : 0)
+    };
+
+    const bool use_multi_mat = (ps->multi_mat_slots > 0);
+    int max_slots = ps->multi_tex_slots;
+    if (max_slots > g_tex_caps.dedicated_slots) {
+        const int u3 = ps->sampler_unit[3];
+        const int u4 = ps->sampler_unit[4];
+        const bool u3_conflict = (ps->b_sampler[3] >= 0) && (u3 == 0 || u3 == 1 || u3 == 2 || u3 == 5);
+        const bool u4_conflict = (ps->b_sampler[4] >= 0) && (u4 == 0 || u4 == 1 || u4 == 2 || u4 == 5);
+        if (u3_conflict || u4_conflict) {
+            max_slots = g_tex_caps.dedicated_slots;
+        }
+    }
+
+    uint8_t os_mask = vbo_sb->mega_os_mask;
+    if (os_mask > 1u && !vbo_sb->mega_chunk_os_mask.empty()) {
+        const uint32_t c0 = gpu_v_first >> 5;
+        const uint32_t c1 = (gpu_v_first + static_cast<uint32_t>(count) - 1u) >> 5;
+        const uint32_t max_c = static_cast<uint32_t>(vbo_sb->mega_chunk_os_mask.size()) - 1u;
+        const uint32_t ec = (c1 <= max_c) ? c1 : max_c;
+        uint8_t m = 0;
+        for (uint32_t ci = c0; ci <= ec; ++ci) {
+            m |= vbo_sb->mega_chunk_os_mask[ci];
+        }
+        os_mask = (m != 0u) ? m : 1u;
+    }
+    if (os_mask == 0u) os_mask = 1u;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!tl.batch_active) {
+            tl.batch_active = true;
+            tl.batch_is_gpu = true;
+            tl.batch_ps = ps;
+            if (!key_unchanged) {
+                tl.batch_key = key;
+                tl.batch_key_version = ps->batch_key_version;
+            }
+            tl.gpu_draws_count = 0;
+            tl.gpu_verts_count = 0;
+            tl.batch_tex_count = 0;
+            tl.batch_mat_count = 0;
+            tl.last_mat_version = 0;
+            tl.last_mat_slot = -1;
+            tl.BumpBatchTexGen();
+        }
+
+        const int saved_tex_count = tl.batch_tex_count;
+        const int saved_mat_count = tl.batch_mat_count;
+        const int saved_last_mat_slot = tl.last_mat_slot;
+        const uint64_t saved_last_mat_version = tl.last_mat_version;
+
+        uint8_t out_m_u8 = 0;
+        if (use_multi_mat) {
+            int mat_slot = -1;
+            if (tl.last_mat_slot >= 0 && tl.last_mat_version == ps->mat_version) {
+                mat_slot = tl.last_mat_slot;
+            } else {
+                for (int k = 0; k < tl.batch_mat_count; ++k) {
+                    if (memcmp(&tl.batch_mat_params[k * 3], ps->params, sizeof(ps->params)) == 0 &&
+                        memcmp(&tl.batch_mat_colour_xform[k * 16], ps->colour_xform, sizeof(ps->colour_xform)) == 0) {
+                        mat_slot = k;
+                        break;
+                    }
+                }
+                if (mat_slot < 0) {
+                    if (tl.batch_mat_count < ps->multi_mat_slots) {
+                        mat_slot = tl.batch_mat_count++;
+                        memcpy(&tl.batch_mat_params[mat_slot * 3], ps->params, sizeof(ps->params));
+                        memcpy(&tl.batch_mat_colour_xform[mat_slot * 16], ps->colour_xform, sizeof(ps->colour_xform));
+                    } else {
+                        const FlushReason mr =
+                            (memcmp(&tl.batch_mat_colour_xform[0], ps->colour_xform, sizeof(ps->colour_xform)) != 0)
+                                ? FlushReason::KeyColour
+                                : FlushReason::KeyParams;
+                        FlushBatch(mr);
+                        continue;
+                    }
+                }
+                tl.last_mat_slot = mat_slot;
+                tl.last_mat_version = ps->mat_version;
+            }
+            out_m_u8 = static_cast<uint8_t>(mat_slot);
+        }
+
+        int local_slot[3] = {-1, -1, -1};
+        bool tex_overflow = false;
+        uint8_t s0 = 0, s1 = 0, s2 = 0;
+        if (os_mask & 1u) {
+            s0 = static_cast<uint8_t>(ResolveTexSlot(draw_tex, 0, max_slots, local_slot, tex_overflow));
+        }
+        if (!tex_overflow && ((os_mask & 2u) || (!triple && (os_mask & 4u)))) {
+            s1 = static_cast<uint8_t>(ResolveTexSlot(draw_tex, 1, max_slots, local_slot, tex_overflow));
+        }
+        if (!tex_overflow) {
+            if (triple && (os_mask & 4u)) {
+                s2 = static_cast<uint8_t>(ResolveTexSlot(draw_tex, 2, max_slots, local_slot, tex_overflow));
+            } else {
+                s2 = s1;
+            }
+        }
+
+        if (tex_overflow) {
+            tl.batch_tex_count = saved_tex_count;
+            tl.batch_mat_count = saved_mat_count;
+            tl.last_mat_slot = saved_last_mat_slot;
+            tl.last_mat_version = saved_last_mat_version;
+            FlushBatch(FlushReason::KeyTex);
+            continue;
+        }
+
+        const size_t d_idx = tl.gpu_draws_count++;
+        tl.gpu_cmds[d_idx] = DrawArraysIndirectCmd{
+            static_cast<GLuint>(count),
+            1u,
+            vbo_sb->mega_base_vert + gpu_v_first,
+            static_cast<GLuint>(d_idx)
+        };
+        // Row-major MatrixW maps directly to the 3 affine rows without a 4x4 transpose!
+        tl.gpu_insts[d_idx] = GpuDrawInstance{
+            mw_rowmajor[0], mw_rowmajor[1], mw_rowmajor[3],
+            mw_rowmajor[4], mw_rowmajor[5], mw_rowmajor[7],
+            mw_rowmajor[8], mw_rowmajor[9], mw_rowmajor[11],
+            s0, s1, s2, out_m_u8
+        };
+        tl.gpu_verts_count += static_cast<size_t>(count);
+        tl.stats.batched_draws_in++;
+        tl.stats.path_gpu_draws++;
+        tl.stats.path_eng_fast_draws++;
+        break;
+    }
+
+    if (profile_now) {
+        auto t1 = std::chrono::steady_clock::now();
+        const uint64_t total_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        const uint64_t flush_delta = tl.stats.flush_cpu_ns - flush_ns_before;
+        tl.stats.batch_cpu_ns += (total_ns > flush_delta) ? (total_ns - flush_delta) : 0;
+    }
+
+    return true;
+}
+
 void OnEndOfFrame() {
     FlushBatch(FlushReason::EndOfFrame);
     DrainRetiredBuffers(false);
@@ -4612,6 +4888,7 @@ void OnEndOfFrame() {
                 tl.stats.path_lin_draws = 0;
                 tl.stats.path_idx_draws = 0;
                 tl.stats.path_gpu_draws = 0;
+                tl.stats.path_eng_fast_draws = 0;
                 tl.stats.linear_batches_out = 0;
                 tl.stats.gpu_batches_out = 0;
                 tl.stats.unbatched_da = 0;
@@ -4672,7 +4949,7 @@ void OnEndOfFrame() {
         LogMsg("[DSTBatch] mode=%s | FPS=%.1f | total_draws/f=%.1f | anim_in/f=%.1f "
                "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f (gpu_b=%.0f,lin_b=%.0f) | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f%s | "
                "suppressed_gl/f=%.1f | batch_cpu_ms/f=%.3f | flush_ms/f=%.3f | avg_verts=%.1f | "
-               "paths(gpu=%.0f,q=%.0f,lin=%.0f,idx=%.0f,unb_da=%.0f,unb_de=%.0f) | buf(data=%.0f,del=%.0f) | "
+               "paths(gpu=%.0f,eng=%.0f,q=%.0f,lin=%.0f,idx=%.0f,unb_da=%.0f,unb_de=%.0f) | buf(data=%.0f,del=%.0f) | "
                "flushes(prog=%.0f,tex=%.0f,pv=%.0f,col=%.0f,par=%.0f,cap=%.0f,st=%.0f,oth=%.0f,eof=%.0f)",
                ModeName(cur_mode),
                fps,
@@ -4695,6 +4972,7 @@ void OnEndOfFrame() {
                (tl.stats.flush_cpu_ns / 1000000.0) / pf,
                avg_v,
                tl.stats.path_gpu_draws / f,
+               tl.stats.path_eng_fast_draws / f,
                tl.stats.path_quad_draws / f,
                tl.stats.path_lin_draws / f,
                tl.stats.path_idx_draws / f,
@@ -4724,6 +5002,7 @@ void OnEndOfFrame() {
         tl.stats.path_lin_draws = 0;
         tl.stats.path_idx_draws = 0;
         tl.stats.path_gpu_draws = 0;
+        tl.stats.path_eng_fast_draws = 0;
         tl.stats.linear_batches_out = 0;
         tl.stats.gpu_batches_out = 0;
         tl.stats.unbatched_da = 0;
@@ -4930,6 +5209,7 @@ void DST_GL_APIENTRY Hook_glLinkProgram(GLuint program) {
     if (tl.batch_active && tl.batch_ps && tl.batch_ps->orig_prog == program) {
         FlushBatch(FlushReason::StateChange);
     }
+    dst::engine_opt::OnLinkProgram(program);
     real_glLinkProgram(program);
 
     GLint ok_link = 0;
@@ -5039,6 +5319,7 @@ void DST_GL_APIENTRY Hook_glDeleteProgram(GLuint program) {
             g_programs.erase(it);
         }
     }
+    dst::engine_opt::OnDeleteProgram(program);
     real_glDeleteProgram(program);
 }
 
@@ -5443,6 +5724,7 @@ void DST_GL_APIENTRY Hook_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             }
         }
     }
+    dst::engine_opt::OnDeleteBuffers(n, buffers);
     if (real_glDeleteBuffers) real_glDeleteBuffers(n, buffers);
 }
 

@@ -1,4 +1,5 @@
 #include "registry.h"
+#include "engine_opt/engine_opt_patch.h"
 #include "../platform/host.h"
 #if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
 #include "fps_unlock/fps_unlock_patch.h"
@@ -90,6 +91,7 @@ void SyncNativeStatus(bool force) {
 
 void OnInit() {
     dst::batch::Init();
+    dst::engine_opt::Init();
 #if !defined(DST_DISABLE_ANIM_INTERP) && !defined(DST_BATCH_ONLY)
     dst::sidecar::Init();
 #endif
@@ -117,6 +119,7 @@ void OnEndOfFrame() {
 }
 
 void OnContextReset() {
+    dst::engine_opt::OnContextReset();
     dst::batch::OnContextReset();
 }
 

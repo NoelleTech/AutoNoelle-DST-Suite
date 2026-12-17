@@ -9,6 +9,12 @@ void OnEndOfFrame();
 void OnContextReset();
 const char* GetCurrentModeName();
 
+// Fast direct GPU-transform anim draw entry point used by engine_opt_patch (bypasses PushParam/MatrixW transpose/PopParam/glDrawArrays).
+bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor, GLint first, GLsizei count);
+GLuint GetTrackedBoundVbo();
+GLuint GetTrackedBoundProgram();
+bool IsStandardAnimVao0State();
+
 // Hooked OpenGL entry points (52 functions)
 void DST_GL_APIENTRY Hook_glActiveTexture(GLenum texture);
 void DST_GL_APIENTRY Hook_glBindTexture(GLenum target, GLuint texture);

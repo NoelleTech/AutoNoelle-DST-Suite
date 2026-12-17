@@ -75,6 +75,9 @@ PFN_glBindSampler real_glBindSampler = nullptr;
 PFN_glSamplerParameteri real_glSamplerParameteri = nullptr;
 PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
 PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
+PFN_glVertexAttribDivisor real_glVertexAttribDivisor = nullptr;
+PFN_glMultiDrawArraysIndirectEXT real_glMultiDrawArraysIndirectEXT = nullptr;
+PFN_glCopyBufferSubData real_glCopyBufferSubData = nullptr;
 
 void EnsureContextFunctionsLoaded() {
     // Resolved once in PlatformInit() via OpenGL.framework on macOS.
@@ -196,6 +199,9 @@ void PlatformInit() {
     ResolveGLSym(real_glSamplerParameteri, "glSamplerParameteri");
     ResolveGLSym(real_glCompressedTexImage3D, "glCompressedTexImage3D", "glCompressedTexImage3DARB");
     ResolveGLSym(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DARB");
+    ResolveGLSym(real_glVertexAttribDivisor, "glVertexAttribDivisor", "glVertexAttribDivisorARB");
+    ResolveGLSym(real_glMultiDrawArraysIndirectEXT, "glMultiDrawArraysIndirect", "glMultiDrawArraysIndirectEXT");
+    ResolveGLSym(real_glCopyBufferSubData, "glCopyBufferSubData");
 
     InstallFlushBufferHook();
 }

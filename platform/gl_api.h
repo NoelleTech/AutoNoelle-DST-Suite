@@ -127,6 +127,15 @@
 #ifndef GL_MAP_UNSYNCHRONIZED_BIT
     #define GL_MAP_UNSYNCHRONIZED_BIT 0x0020
 #endif
+#ifndef GL_DRAW_INDIRECT_BUFFER
+    #define GL_DRAW_INDIRECT_BUFFER 0x8F3F
+#endif
+#ifndef GL_COPY_READ_BUFFER
+    #define GL_COPY_READ_BUFFER 0x8F36
+#endif
+#ifndef GL_COPY_WRITE_BUFFER
+    #define GL_COPY_WRITE_BUFFER 0x8F37
+#endif
 
 namespace dst::gl {
 
@@ -192,6 +201,9 @@ using PFN_glBindSampler = void (DST_GL_APIENTRY*)(GLuint, GLuint);
 using PFN_glSamplerParameteri = void (DST_GL_APIENTRY*)(GLuint, GLenum, GLint);
 using PFN_glCompressedTexImage3D = void (DST_GL_APIENTRY*)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLsizei, GLint, GLsizei, const GLvoid*);
 using PFN_glCompressedTexSubImage3D = void (DST_GL_APIENTRY*)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLsizei, const GLvoid*);
+using PFN_glVertexAttribDivisor = void (DST_GL_APIENTRY*)(GLuint, GLuint);
+using PFN_glMultiDrawArraysIndirectEXT = void (DST_GL_APIENTRY*)(GLenum, const void*, GLsizei, GLsizei);
+using PFN_glCopyBufferSubData = void (DST_GL_APIENTRY*)(GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr);
 
 extern PFN_glMapBuffer real_glMapBuffer;
 extern PFN_glUnmapBuffer real_glUnmapBuffer;
@@ -251,6 +263,9 @@ extern PFN_glBindSampler real_glBindSampler;
 extern PFN_glSamplerParameteri real_glSamplerParameteri;
 extern PFN_glCompressedTexImage3D real_glCompressedTexImage3D;
 extern PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D;
+extern PFN_glVertexAttribDivisor real_glVertexAttribDivisor;
+extern PFN_glMultiDrawArraysIndirectEXT real_glMultiDrawArraysIndirectEXT;
+extern PFN_glCopyBufferSubData real_glCopyBufferSubData;
 
 // -----------------------------------------------------------------------------
 // GL 1.1 Entry Points (18 functions)

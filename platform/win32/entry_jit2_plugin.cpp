@@ -76,6 +76,9 @@ PFN_glBindSampler real_glBindSampler = nullptr;
 PFN_glSamplerParameteri real_glSamplerParameteri = nullptr;
 PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
 PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
+PFN_glVertexAttribDivisor real_glVertexAttribDivisor = nullptr;
+PFN_glMultiDrawArraysIndirectEXT real_glMultiDrawArraysIndirectEXT = nullptr;
+PFN_glCopyBufferSubData real_glCopyBufferSubData = nullptr;
 
 // GL 1.1 / ES 2.0 core function pointers (18)
 PFN_glBindTexture real_glBindTexture = nullptr;
@@ -260,6 +263,10 @@ void ResolveGlesFunctionsLocked(HMODULE mod) {
     resolve(real_glSamplerParameteri, "glSamplerParameteri");
     resolve_fallback(real_glCompressedTexImage3D, "glCompressedTexImage3D", "glCompressedTexImage3DOES");
     resolve_fallback(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DOES");
+    resolve_fallback(real_glVertexAttribDivisor, "glVertexAttribDivisor", "glVertexAttribDivisorEXT");
+    if (!real_glVertexAttribDivisor) resolve(real_glVertexAttribDivisor, "glVertexAttribDivisorANGLE");
+    resolve_fallback(real_glMultiDrawArraysIndirectEXT, "glMultiDrawArraysIndirectEXT", "glMultiDrawArraysIndirect");
+    resolve(real_glCopyBufferSubData, "glCopyBufferSubData");
 
     resolve(real_glBindTexture, "glBindTexture");
     resolve(real_glDeleteTextures, "glDeleteTextures");

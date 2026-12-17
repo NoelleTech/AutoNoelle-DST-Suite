@@ -76,6 +76,9 @@ PFN_glBindSampler real_glBindSampler = nullptr;
 PFN_glSamplerParameteri real_glSamplerParameteri = nullptr;
 PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
 PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
+PFN_glVertexAttribDivisor real_glVertexAttribDivisor = nullptr;
+PFN_glMultiDrawArraysIndirectEXT real_glMultiDrawArraysIndirectEXT = nullptr;
+PFN_glCopyBufferSubData real_glCopyBufferSubData = nullptr;
 
 // GL 1.1 function pointers (18)
 PFN_glBindTexture real_glBindTexture = nullptr;
@@ -271,6 +274,9 @@ void EnsureContextFunctionsLoaded() {
     ResolveExt(real_glSamplerParameteri, "glSamplerParameteri");
     ResolveExt(real_glCompressedTexImage3D, "glCompressedTexImage3D", "glCompressedTexImage3DARB");
     ResolveExt(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DARB");
+    ResolveExt(real_glVertexAttribDivisor, "glVertexAttribDivisor", "glVertexAttribDivisorARB");
+    ResolveExt(real_glMultiDrawArraysIndirectEXT, "glMultiDrawArraysIndirect", "glMultiDrawArraysIndirectEXT");
+    ResolveExt(real_glCopyBufferSubData, "glCopyBufferSubData");
 
     if (real_glUseProgram != nullptr && real_glBindBuffer != nullptr) {
         g_ext_loaded.store(true, std::memory_order_release);

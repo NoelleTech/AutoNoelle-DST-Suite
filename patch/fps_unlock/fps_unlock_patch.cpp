@@ -3,6 +3,7 @@
 #include "../../platform/host.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -351,10 +352,18 @@ void Init() {
 void OnEndOfFrame() {
 #if DST_FPS_UNLOCK_WIN64
     const uint64_t frame = ++g_frame_count;
-    // Poll config every 30 frames (~0.25-0.5s); also retry immediately while waiting for cGame*.
+    // Poll config at most once per second (checked every 60 frames); retry immediately while waiting for cGame*.
     const bool waiting = !g_active.load(std::memory_order_acquire);
-    if (!waiting && (frame % 30u != 0u)) {
-        return;
+    if (!waiting) {
+        if (frame % 60u != 0u) {
+            return;
+        }
+        static auto s_last_cfg_poll = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - s_last_cfg_poll).count() < 1.0) {
+            return;
+        }
+        s_last_cfg_poll = now;
     }
 
     const int desired = ReadConfiguredFpsLimit();

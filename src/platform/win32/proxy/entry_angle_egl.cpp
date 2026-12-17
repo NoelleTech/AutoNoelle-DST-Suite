@@ -8,7 +8,7 @@
 #endif
 #include <windows.h>
 
-#include "pe_iat_util.h"
+#include "../pe_iat_util.h"
 
 #include <atomic>
 #include <cstring>

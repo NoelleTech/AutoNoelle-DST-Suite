@@ -1,6 +1,6 @@
 #include "../gl_api.h"
 #include "../host.h"
-#include "../../patch/registry.h"
+#include "../../batch/registry.h"
 
 #include <dlfcn.h>
 #include <objc/message.h>

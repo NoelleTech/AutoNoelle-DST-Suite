@@ -2,8 +2,8 @@
 #undef NDEBUG
 #endif
 
-#include "anim_interp_math.h"
-#include "anim_interp_win64_resolver.h"
+#include "../archive/anim_interp/anim_interp_math.h"
+#include "../archive/anim_interp/anim_interp_win64_resolver.h"
 
 #include <cassert>
 #include <cmath>

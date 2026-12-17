@@ -26,32 +26,22 @@ local IS_ZH = IsChineseLocale()
 
 local TEXT = IS_ZH and {
     BATCH_LABEL = "原生渲染合批",
+    ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "开启",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "关闭",
-    BATCH_OPT_V3 = "V3 多纹理合批",
-    BATCH_OPT_DXT5 = "V4 DXT5 图集",
-    BATCH_OPT_RT = "V4 RT 图集",
-    BATCH_TIP_BASE = "热切换 3 种原生合批方案：V3 多纹理（零额外显存，动态扩展至 25~26 槽）、V4 6×8K DXT5 数组动态图集（~512 MB 显存，单采样槽）、V4 GPU RT 四叉树动态图集（点击应用后约 0.5 秒热生效并自动释放旧图集显存）。",
+    BATCH_TIP_BASE = "启用原生 V3 渲染合批（动态多纹理槽 + 16 材质 + GPU Mega-VBO + 地面合批），点击应用后约 1 秒生效，无需重启游戏。",
     STATUS_PREFIX = "\n当前状态：",
     HOST_NOT_DETECTED = "未检测到原生补丁库（plugin_dst_batch.dll / libGLESv2.dll / opengl32.dll / libdst_batch.dylib 未加载）。",
-    BATCH_ACTIVE_ALL = "已启用（V3 动态多纹理 14~26 槽 + 16 材质合批）",
-    BATCH_ACTIVE_DXT5 = "已启用（V4 6×8K DXT5 数组动态图集 + V3 兜底）",
-    BATCH_ACTIVE_RT = "已启用（V4 GPU FBO RT 四叉树动态图集 + V3 兜底）",
+    BATCH_ACTIVE_ON = "已启用（V3 原生渲染合批）",
     BATCH_ACTIVE_OFF = "已关闭（原生合批旁路）",
-    BATCH_ACTIVE_CUSTOM = "已启用（自定义模式：%s）",
 } or {
     BATCH_LABEL = "Native GL Batch",
+    ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "Enabled",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "Disabled",
-    BATCH_OPT_V3 = "V3 Multi-Tex",
-    BATCH_OPT_DXT5 = "V4 DXT5 Atlas",
-    BATCH_OPT_RT = "V4 RT Atlas",
-    BATCH_TIP_BASE = "Hot-switch between 3 native batching modes: V3 Multi-Tex (0 extra VRAM, up to 26 slots), V4 6x8K DXT5 Array Atlas (~512 MB VRAM), and V4 GPU RT Quadtree Atlas (hot-applies in ~0.5s on Apply).",
+    BATCH_TIP_BASE = "Toggle native V3 render batching (dynamic multi-texture + 16-mat + GPU Mega-VBO + ground batching). Applies in ~1s without restarting.",
     STATUS_PREFIX = "\nStatus: ",
     HOST_NOT_DETECTED = "Native GL host not detected (plugin_dst_batch.dll / libGLESv2.dll / opengl32.dll / libdst_batch.dylib not loaded).",
-    BATCH_ACTIVE_ALL = "Active (V3 dynamic 14..26-slot multi-texture + 16-mat)",
-    BATCH_ACTIVE_DXT5 = "Active (V4 6x8K DXT5 array dynamic atlas + V3 fallback)",
-    BATCH_ACTIVE_RT = "Active (V4 GPU FBO RT quadtree dynamic atlas + V3 fallback)",
+    BATCH_ACTIVE_ON = "Active (V3 native render batching)",
     BATCH_ACTIVE_OFF = "Disabled (bypassed)",
-    BATCH_ACTIVE_CUSTOM = "Active (custom mode: %s)",
 }
 
 local function NowSec()
@@ -61,22 +51,21 @@ local function NowSec()
     return 0
 end
 
-local cached_batch_mode = "all"
+local cached_batch_mode = "v3"
 local cached_status = nil
 local cached_status_alive = false
 
-local function NormalizeBatchMode(mode)
+local function NormalizeBatchEnabled(mode)
+    if mode == false then
+        return "off"
+    end
     if type(mode) == "string" then
         local lower = string.lower(mode)
-        if lower == "off" then
+        if lower == "off" or lower == "0" or lower == "false" or lower == "no" then
             return "off"
-        elseif lower == "dxt5_atlas" or lower == "dxt5" or lower == "v4_dxt5" then
-            return "dxt5_atlas"
-        elseif lower == "rt_atlas" or lower == "rt" or lower == "v4_rt" then
-            return "rt_atlas"
         end
     end
-    return "all"
+    return "v3"
 end
 
 local function DecodeJsonSafe(str)
@@ -117,9 +106,9 @@ local function LoadSettingsAndStatus(cb)
 
             local batch_mode = cached_batch_mode
             if settings ~= nil and settings.batch_mode ~= nil then
-                batch_mode = NormalizeBatchMode(settings.batch_mode)
+                batch_mode = NormalizeBatchEnabled(settings.batch_mode)
             elseif alive and status.batch_mode ~= nil then
-                batch_mode = NormalizeBatchMode(status.batch_mode)
+                batch_mode = NormalizeBatchEnabled(status.batch_mode)
             end
 
             cached_batch_mode = batch_mode
@@ -134,7 +123,7 @@ local function LoadSettingsAndStatus(cb)
 end
 
 local function SaveBatchMode(batch_mode)
-    local norm_batch = NormalizeBatchMode(batch_mode)
+    local norm_batch = NormalizeBatchEnabled(batch_mode)
     cached_batch_mode = norm_batch
 
     if not TheSim or not TheSim.GetPersistentString or not TheSim.SetPersistentString or not GLOBAL.json or not GLOBAL.json.encode then
@@ -156,23 +145,11 @@ local function BuildBatchTooltip(status, alive)
     if not alive or type(status) ~= "table" then
         return TEXT.BATCH_TIP_BASE .. TEXT.STATUS_PREFIX .. TEXT.HOST_NOT_DETECTED
     end
-    local m = tostring(status.batch_mode or "all")
-    local line
-    if m == "off" then
-        line = TEXT.BATCH_ACTIVE_OFF
-    elseif m == "all" then
-        line = TEXT.BATCH_ACTIVE_ALL
-    elseif m == "dxt5_atlas" then
-        line = TEXT.BATCH_ACTIVE_DXT5
-    elseif m == "rt_atlas" then
-        line = TEXT.BATCH_ACTIVE_RT
-    else
-        line = string.format(TEXT.BATCH_ACTIVE_CUSTOM, m)
-    end
+    local m = NormalizeBatchEnabled(status.batch_mode)
+    local line = (m == "off") and TEXT.BATCH_ACTIVE_OFF or TEXT.BATCH_ACTIVE_ON
     return TEXT.BATCH_TIP_BASE .. TEXT.STATUS_PREFIX .. line
 end
 
--- Warm up cache at mod init so opening OptionsScreen immediately reflects persisted choices.
 LoadSettingsAndStatus(nil)
 
 local function FindSpinnerOptionIndex(options, value)
@@ -216,7 +193,6 @@ local function EnsureGridRows(grid, min_rows)
 end
 
 local function CreateNativeOptionSpinner(label_text, spinner_data, tooltip_text, tooltip_widget, tooltip_divider)
-    -- Matches exact dimensions in scripts/screens/redux/optionsscreen.lua
     local label_width = 200
     local spinner_width = 220
     local spinner_height = 36
@@ -269,9 +245,7 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
 
     local batch_options = {
         { text = TEXT.OFF, data = "off" },
-        { text = TEXT.BATCH_OPT_V3, data = "all" },
-        { text = TEXT.BATCH_OPT_DXT5, data = "dxt5_atlas" },
-        { text = TEXT.BATCH_OPT_RT, data = "rt_atlas" },
+        { text = TEXT.ON, data = "v3" },
     }
 
     local graphicsroot = self.grid_graphics.parent

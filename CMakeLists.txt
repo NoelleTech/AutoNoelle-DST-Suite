@@ -10,17 +10,18 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Active V3 render batching core (no V4 atlases, no FPS unlock)
 set(CORE_BATCH_SOURCES
-    platform/host.cpp
-    patch/registry.cpp
-    patch/batch/batch_patch.cpp
-    patch/engine_opt/engine_opt_patch.cpp
+    src/platform/host.cpp
+    src/batch/registry.cpp
+    src/batch/batch_patch.cpp
+    src/batch/engine_opt_patch.cpp
 )
 
-set(CORE_SOURCES
+# Legacy proxy / macOS host sources (V3 batching + optional anim_interp sidecar loader, no FPS unlock)
+set(CORE_PROXY_SOURCES
     ${CORE_BATCH_SOURCES}
-    platform/sidecar_loader.cpp
-    patch/fps_unlock/fps_unlock_patch.cpp
+    src/platform/sidecar_loader.cpp
 )
 
 if(APPLE)
@@ -29,8 +30,8 @@ if(APPLE)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 
     add_library(dst_batch SHARED
-        ${CORE_SOURCES}
-        platform/macos/entry_macos.mm
+        ${CORE_PROXY_SOURCES}
+        src/platform/macos/entry_macos.mm
     )
     set_target_properties(dst_batch PROPERTIES
         OUTPUT_NAME "dst_batch"
@@ -44,20 +45,48 @@ if(APPLE)
     target_link_options(dst_batch PRIVATE "-Wl,-undefined,dynamic_lookup")
 
     add_library(dst_anim_interp SHARED
-        platform/macos/binary_hook_macos.cpp
-        patch/anim_interp/anim_interp_patch.cpp
+        src/platform/macos/binary_hook_macos.cpp
+        archive/anim_interp/anim_interp_patch.cpp
     )
     set_target_properties(dst_anim_interp PROPERTIES
         OUTPUT_NAME "dst_anim_interp"
     )
     target_compile_options(dst_anim_interp PRIVATE -Wall -Wextra)
 elseif(WIN32)
+    # Primary DontStarveLuaJit2 native plugin target (plugin_dst_batch.dll):
+    # Pure V3 render batching only (no V4 mode switching, no FPS unlock, no anim_interp sidecar).
+    add_library(dst_jit2_plugin SHARED
+        ${CORE_BATCH_SOURCES}
+        src/platform/win32/entry_jit2_plugin.cpp
+    )
+    set_target_properties(dst_jit2_plugin PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "plugin_dst_batch"
+        SUFFIX ".dll"
+    )
+    target_compile_definitions(dst_jit2_plugin PRIVATE
+        DST_BATCH_ONLY=1
+        _CRT_SECURE_NO_WARNINGS
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+    if(MSVC)
+        set_property(TARGET dst_jit2_plugin PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(dst_jit2_plugin PRIVATE /W3 /utf-8 /Zi)
+        target_link_options(dst_jit2_plugin PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+    else()
+        target_compile_options(dst_jit2_plugin PRIVATE -Wall -Wextra)
+        target_link_options(dst_jit2_plugin PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+    target_link_libraries(dst_jit2_plugin PRIVATE kernel32)
+
+    # Legacy Windows OpenGL proxy (opengl32.dll)
     add_library(opengl32 SHARED
-        ${CORE_SOURCES}
-        platform/win32/entry_win32.cpp
+        ${CORE_PROXY_SOURCES}
+        src/platform/win32/proxy/entry_win32.cpp
     )
     if(NOT MSVC)
-        target_sources(opengl32 PRIVATE platform/win32/opengl32.def)
+        target_sources(opengl32 PRIVATE src/platform/win32/proxy/opengl32.def)
     endif()
     set_target_properties(opengl32 PROPERTIES
         PREFIX ""
@@ -82,7 +111,7 @@ elseif(WIN32)
     # IMPORTANT: Never link against opengl32 here (we ARE the opengl32.dll proxy).
     target_link_libraries(opengl32 PRIVATE gdi32 kernel32)
 
-    # Windows ANGLE (OpenGL ES 2.0 -> D3D9) proxies used by Steam Windows DST.
+    # Legacy Windows ANGLE (OpenGL ES 2.0 -> D3D9) proxies used by Steam Windows DST.
     if(MSVC)
         if(CMAKE_SIZEOF_VOID_P EQUAL 8)
             set(DST_MSVC_MACHINE "X64")
@@ -94,9 +123,9 @@ elseif(WIN32)
         add_custom_command(
             OUTPUT "${DST_GLES2_EXP}" "${DST_GLES2_IMPLIB}"
             COMMAND "${CMAKE_AR}" /NOLOGO "/MACHINE:${DST_MSVC_MACHINE}"
-                    "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/platform/win32/libGLESv2.def"
+                    "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win32/proxy/libGLESv2.def"
                     "/OUT:${DST_GLES2_IMPLIB}"
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/platform/win32/libGLESv2.def"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win32/proxy/libGLESv2.def"
             COMMENT "Generating libGLESv2 export object"
         )
         set(DST_EGL_EXP "${CMAKE_CURRENT_BINARY_DIR}/libEGL_fwd.exp")
@@ -104,9 +133,9 @@ elseif(WIN32)
         add_custom_command(
             OUTPUT "${DST_EGL_EXP}" "${DST_EGL_IMPLIB}"
             COMMAND "${CMAKE_AR}" /NOLOGO "/MACHINE:${DST_MSVC_MACHINE}"
-                    "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/platform/win32/libEGL.def"
+                    "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win32/proxy/libEGL.def"
                     "/OUT:${DST_EGL_IMPLIB}"
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/platform/win32/libEGL.def"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win32/proxy/libEGL.def"
             COMMENT "Generating libEGL export object"
         )
         add_custom_target(dst_angle_gles2_exp DEPENDS "${DST_GLES2_EXP}")
@@ -114,14 +143,14 @@ elseif(WIN32)
     endif()
 
     add_library(dst_angle_gles2 SHARED
-        ${CORE_SOURCES}
-        platform/win32/entry_angle_gles2.cpp
+        ${CORE_PROXY_SOURCES}
+        src/platform/win32/proxy/entry_angle_gles2.cpp
     )
     if(MSVC)
         add_dependencies(dst_angle_gles2 dst_angle_gles2_exp)
         target_link_options(dst_angle_gles2 PRIVATE "${DST_GLES2_EXP}")
     else()
-        target_sources(dst_angle_gles2 PRIVATE platform/win32/libGLESv2.def)
+        target_sources(dst_angle_gles2 PRIVATE src/platform/win32/proxy/libGLESv2.def)
     endif()
     set_target_properties(dst_angle_gles2 PROPERTIES
         PREFIX ""
@@ -146,13 +175,13 @@ elseif(WIN32)
     target_link_libraries(dst_angle_gles2 PRIVATE kernel32)
 
     add_library(dst_angle_egl SHARED
-        platform/win32/entry_angle_egl.cpp
+        src/platform/win32/proxy/entry_angle_egl.cpp
     )
     if(MSVC)
         add_dependencies(dst_angle_egl dst_angle_egl_exp)
         target_link_options(dst_angle_egl PRIVATE "${DST_EGL_EXP}")
     else()
-        target_sources(dst_angle_egl PRIVATE platform/win32/libEGL.def)
+        target_sources(dst_angle_egl PRIVATE src/platform/win32/proxy/libEGL.def)
     endif()
     set_target_properties(dst_angle_egl PROPERTIES
         PREFIX ""
@@ -176,9 +205,10 @@ elseif(WIN32)
     endif()
     target_link_libraries(dst_angle_egl PRIVATE kernel32)
 
+    # Archived / optional sidecar DLL (dst_anim_interp.dll)
     add_library(dst_anim_interp SHARED
-        platform/win32/binary_hook_win32.cpp
-        patch/anim_interp/anim_interp_patch.cpp
+        src/platform/win32/binary_hook_win32.cpp
+        archive/anim_interp/anim_interp_patch.cpp
     )
     set_target_properties(dst_anim_interp PROPERTIES
         PREFIX ""
@@ -198,38 +228,9 @@ elseif(WIN32)
         target_link_options(dst_anim_interp PRIVATE -static -static-libgcc -static-libstdc++)
     endif()
     target_link_libraries(dst_anim_interp PRIVATE kernel32)
-
-    # DontStarveLuaJit2 native plugin target (plugin_dst_batch.dll) that attaches via
-    # Plugin SDK v1 after plugin_render_angle and auto-detects Vulkan / D3D11 / D3D9.
-    # Includes batching + fps_unlock (anim_interp sidecar disabled).
-    add_library(dst_jit2_plugin SHARED
-        ${CORE_BATCH_SOURCES}
-        patch/fps_unlock/fps_unlock_patch.cpp
-        platform/win32/entry_jit2_plugin.cpp
-    )
-    set_target_properties(dst_jit2_plugin PROPERTIES
-        PREFIX ""
-        OUTPUT_NAME "plugin_dst_batch"
-        SUFFIX ".dll"
-    )
-    target_compile_definitions(dst_jit2_plugin PRIVATE
-        DST_DISABLE_ANIM_INTERP=1
-        _CRT_SECURE_NO_WARNINGS
-        NOMINMAX
-        WIN32_LEAN_AND_MEAN
-    )
-    if(MSVC)
-        set_property(TARGET dst_jit2_plugin PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-        target_compile_options(dst_jit2_plugin PRIVATE /W3 /utf-8 /Zi)
-        target_link_options(dst_jit2_plugin PRIVATE /DEBUG /OPT:REF /OPT:ICF)
-    else()
-        target_compile_options(dst_jit2_plugin PRIVATE -Wall -Wextra)
-        target_link_options(dst_jit2_plugin PRIVATE -static -static-libgcc -static-libstdc++)
-    endif()
-    target_link_libraries(dst_jit2_plugin PRIVATE kernel32)
 endif()
 
-add_executable(test_batch_math patch/batch/test_batch_math.cpp)
+add_executable(test_batch_math tests/test_batch_math.cpp)
 if(WIN32)
     target_compile_definitions(test_batch_math PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
@@ -243,7 +244,7 @@ else()
     endif()
 endif()
 
-add_executable(test_anim_interp patch/anim_interp/test_anim_interp.cpp)
+add_executable(test_anim_interp tests/test_anim_interp.cpp)
 if(WIN32)
     target_compile_definitions(test_anim_interp PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
@@ -257,7 +258,7 @@ else()
     endif()
 endif()
 
-add_executable(test_host_config platform/test_host_config.cpp)
+add_executable(test_host_config tests/test_host_config.cpp)
 if(WIN32)
     target_compile_definitions(test_host_config PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()

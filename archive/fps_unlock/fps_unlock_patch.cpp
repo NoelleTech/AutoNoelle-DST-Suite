@@ -1,6 +1,6 @@
 #include "fps_unlock_patch.h"
-#include "../../platform/config_parse.h"
-#include "../../platform/host.h"
+#include "../../src/platform/config_parse.h"
+#include "../../src/platform/host.h"
 
 #include <atomic>
 #include <chrono>

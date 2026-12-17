@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../platform/gl_api.h"
+#include "../platform/gl_api.h"
 
 namespace dst::batch {
 

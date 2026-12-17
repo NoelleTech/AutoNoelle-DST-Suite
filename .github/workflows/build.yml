@@ -206,7 +206,7 @@ jobs:
           mkdir -p artifact artifact/optional_anim_interp artifact/mods
           cp build/libdst_batch.dylib artifact/libdst_batch.dylib
           cp build/libdst_anim_interp.dylib artifact/optional_anim_interp/libdst_anim_interp.dylib
-          cp platform/macos/launch_dst.sh artifact/launch_dst.sh
+          cp src/platform/macos/launch_dst.sh artifact/launch_dst.sh
           cp -R mod/dst_native_settings artifact/mods/dst_native_settings
           cp README.md artifact/README.md
 

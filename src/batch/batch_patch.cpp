@@ -1,9 +1,8 @@
 #include "batch_patch.h"
-#include "v4_atlases.h"
-#include "../engine_opt/engine_opt_patch.h"
-#include "../../platform/config_parse.h"
-#include "../../platform/gl_api.h"
-#include "../../platform/host.h"
+#include "engine_opt_patch.h"
+#include "../platform/config_parse.h"
+#include "../platform/gl_api.h"
+#include "../platform/host.h"
 
 #include <array>
 #include <atomic>
@@ -35,50 +34,45 @@ using namespace dst::gl;
 using dst::host::LogMsg;
 
 // -----------------------------------------------------------------------------
-// Mode & Configuration
+// Configuration (V3 Batching On / Off Toggle)
 // -----------------------------------------------------------------------------
 
-enum class BatchMode : int {
-    Off = 0,
-    Telemetry = 1,
-    Pigman = 2,
-    All = 3,
-    Dxt5Atlas = 4,
-    RtAtlas = 5,
-};
+static std::atomic<bool> g_batch_enabled{true};
 
-static std::atomic<int> g_batch_mode{static_cast<int>(BatchMode::All)};
-
-static const char* ModeName(BatchMode m) {
-    switch (m) {
-        case BatchMode::Off: return "off";
-        case BatchMode::Telemetry: return "telemetry";
-        case BatchMode::Pigman: return "pigman";
-        case BatchMode::All: return "all";
-        case BatchMode::Dxt5Atlas: return "dxt5_atlas";
-        case BatchMode::RtAtlas: return "rt_atlas";
-    }
-    return "all";
-}
-
-static BatchMode ParseModeString(const char* s) {
-    if (!s) return BatchMode::All;
+static inline bool ParseBatchEnabled(const char* s) {
+    if (!s) return true;
     std::string tok;
     if (!dst::config::ParseBatchModeToken(s, tok)) {
-        return BatchMode::All;
+        bool toggle = true;
+        if (dst::config::ParseToggleString(s, toggle)) {
+            return toggle;
+        }
+        return true;
     }
-    if (tok == "off") return BatchMode::Off;
-    if (tok == "telemetry") return BatchMode::Telemetry;
-    if (tok == "pigman") return BatchMode::Pigman;
-    if (tok == "dxt5_atlas") return BatchMode::Dxt5Atlas;
-    if (tok == "rt_atlas") return BatchMode::RtAtlas;
-    return BatchMode::All;
+    return tok != "off";
 }
 
+static inline bool IsGlEs2Version(const char* ver) {
+    return ver != nullptr && std::strncmp(ver, "OpenGL ES 2.", 12) == 0;
+}
+
+static inline bool IsGlEs3OrNewer(const char* ver) {
+    if (!ver || std::strncmp(ver, "OpenGL ES ", 10) != 0) return false;
+    const char major = ver[10];
+    return (major >= '3' && major <= '9');
+}
+
+static inline void DrainGlErrors() {
+    if (!real_glGetError) return;
+    for (int i = 0; i < 32; ++i) {
+        if (real_glGetError() == GL_NO_ERROR) break;
+    }
+}
+
+static constexpr size_t kFastTexSlots = 65536;
 static constexpr int kMaxTrackedTexUnits = 32;
 static constexpr int kMaxDedicatedTexSlots = 26; // GL_TEXTURE6..GL_TEXTURE31 (dedicated, zero restore)
-static constexpr int kMaxBatchTexSlots = 26;     // Runtime scales up to 25/26 dedicated (or 10 dedicated + 4 borrowed on 16-unit GL)
-static constexpr uint8_t kArrayAtlasSlotSentinel = 255;
+static constexpr int kMaxBatchTexSlots = 26;     // Runtime scales up to 26 dedicated (or 10 dedicated + 4 borrowed on 16-unit GL)
 static constexpr int kMaxBatchMatSlots = 16;     // PARAMS + COLOUR_XFORM slots per batch
 static constexpr uint64_t kProfileSampleMask = 15ULL; // Sample 1 in 16 frames when profile=on (~94% less QPC overhead)
 static std::atomic<bool> g_profile_cpu{false};
@@ -107,106 +101,17 @@ static inline float FastSamplerIdx(float raw_u) {
     return std::floor(raw_u * 0.5f);
 }
 
-static void RefreshModeFromEnvOrFile() {
+static void RefreshEnabledFromEnvOrFile() {
     static std::atomic<bool> env_checked{false};
     if (!env_checked.exchange(true)) {
         std::string env_mode = dst::host::GetEnv("DST_BATCH_MODE");
         if (!env_mode.empty()) {
-            g_batch_mode.store(static_cast<int>(ParseModeString(env_mode.c_str())), std::memory_order_relaxed);
+            g_batch_enabled.store(ParseBatchEnabled(env_mode.c_str()), std::memory_order_relaxed);
         }
     }
     std::string file_mode;
     if (dst::host::ReadBatchModeSetting(file_mode)) {
-        g_batch_mode.store(static_cast<int>(ParseModeString(file_mode.c_str())), std::memory_order_relaxed);
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Pigman Atlas Hashing & Recognition
-// -----------------------------------------------------------------------------
-
-struct AtlasMipSig {
-    int width;
-    int height;
-    int size;
-    uint64_t hash;
-};
-
-static constexpr AtlasMipSig kPigmanAtlasSigs[] = {
-    { 2048, 2048, 4194304, 0xa13ce31f17692e2cULL },
-    { 1024, 1024, 1048576, 0x4ebecfdf8e3fc27eULL },
-    {  512,  512,  262144, 0x2df601b656eff65fULL },
-    {  256,  256,   65536, 0x2d05d10c68be42eeULL },
-    {  128,  128,   16384, 0x59b8fae857e70bf8ULL },
-    {   64,   64,    4096, 0x4ab97d5d3be92bf6ULL },
-    {   32,   32,    1024, 0x60d4eddf51009edeULL },
-    {   16,   16,     256, 0x1c5f9d7fbfa5ba0eULL },
-    { 1024,  512,  524288, 0x90596c688938757fULL },
-    {  512,  256,  131072, 0xed8b2d03bb680473ULL },
-    {  256,  128,   32768, 0x1368e77b9b9413e8ULL },
-    {  128,   64,    8192, 0xcf59a05fae917541ULL },
-    {   64,   32,    2048, 0xf8424bd693929ca9ULL },
-    {   32,   16,     512, 0x6915ae887596b44fULL },
-};
-
-static uint64_t SampleHash(const uint8_t* buf, size_t n) {
-    uint64_t h = 0xcbf29ce484222325ULL;
-    if (n <= 4096) {
-        for (size_t i = 0; i < n; ++i) {
-            h ^= buf[i];
-            h *= 0x100000001b3ULL;
-        }
-        return h;
-    }
-    for (size_t i = 0; i < 64; ++i) {
-        size_t pos = (i * (n - 16)) / 63;
-        for (size_t j = 0; j < 16; ++j) {
-            h ^= buf[pos + j];
-            h *= 0x100000001b3ULL;
-        }
-    }
-    return h;
-}
-
-static constexpr size_t kFastTexSlots = 65536;
-static std::array<std::atomic<uint8_t>, kFastTexSlots> g_is_pigman_tex{};
-static std::mutex g_extra_tex_mutex;
-static std::unordered_set<GLuint> g_extra_pigman_tex;
-
-static void MarkPigmanTex(GLuint tex, bool is_pig) {
-    if (tex == 0) return;
-    if (tex < kFastTexSlots) {
-        g_is_pigman_tex[tex].store(is_pig ? 1 : 0, std::memory_order_relaxed);
-    } else {
-        std::lock_guard<std::mutex> lk(g_extra_tex_mutex);
-        if (is_pig) g_extra_pigman_tex.insert(tex);
-        else g_extra_pigman_tex.erase(tex);
-    }
-}
-
-static inline bool IsPigmanTex(GLuint tex) {
-    if (tex == 0) return false;
-    if (tex < kFastTexSlots) {
-        return g_is_pigman_tex[tex].load(std::memory_order_relaxed) != 0;
-    }
-    std::lock_guard<std::mutex> lk(g_extra_tex_mutex);
-    return g_extra_pigman_tex.count(tex) != 0;
-}
-
-static void CheckAndTagPigmanMip(GLuint bound_tex, GLint width, GLint height, GLsizei imageSize, const void* data) {
-    if (bound_tex == 0 || !data || imageSize <= 0) return;
-    for (const auto& sig : kPigmanAtlasSigs) {
-        if (sig.width == width && sig.height == height && sig.size == imageSize) {
-            uint64_t h = SampleHash(static_cast<const uint8_t*>(data), static_cast<size_t>(imageSize));
-            if (h == sig.hash) {
-                if (!IsPigmanTex(bound_tex)) {
-                    MarkPigmanTex(bound_tex, true);
-                    LogMsg("[DSTBatch] Detected pig_build texture id=%u (%dx%d, size=%d, hash=0x%llx)",
-                           bound_tex, width, height, imageSize, (unsigned long long)h);
-                }
-                return;
-            }
-        }
+        g_batch_enabled.store(ParseBatchEnabled(file_mode.c_str()), std::memory_order_relaxed);
     }
 }
 
@@ -324,7 +229,6 @@ struct ProgramState {
     int multi_tex_slots = 0;
     int multi_mat_slots = 0;
     bool is_triple_atlas = false;
-    bool uses_es3_array_sampler = false;
     bool batch_tex_uniforms_bound = false;
 
     // Original uniform locations
@@ -348,7 +252,6 @@ struct ProgramState {
     GLint b_batch_pv = -1;
     GLint b_sampler[6];
     GLint b_batch_tex[kMaxBatchTexSlots];
-    GLint b_atlas_arr = -1;
     GLint b_batch_params = -1;
     GLint b_batch_colour_xform = -1;
     GLint b_colour_xform = -1;
@@ -406,7 +309,6 @@ struct ProgramState {
         GLint b_batch_pv = -1;
         GLint b_sampler[6] = {-1, -1, -1, -1, -1, -1};
         GLint b_batch_tex[kMaxBatchTexSlots];
-        GLint b_atlas_arr = -1;
         GLint b_colour_xform = -1;
         GLint b_params = -1;
         GLint b_batch_params = -1;
@@ -567,26 +469,20 @@ static void CommentOutUniformSamplerArray(std::string& s, size_t limit_pos) {
 struct BatchTexCaps {
     bool detected = false;
     bool is_es3 = false;
-    bool has_array_sampler = false;
     int hw_tex_units = 16;
     int dedicated_slots = 10;
     int max_tex_slots = 14;
-    int dedicated_array_unit = -1;
     int unit_order[kMaxBatchTexSlots] = {
         6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
         0, 1, 2, 5
     };
-    GLuint dummy_array_tex = 0;
 
     void ResetWithoutGL() {
         detected = false;
         is_es3 = false;
-        has_array_sampler = false;
         hw_tex_units = 16;
         dedicated_slots = 10;
         max_tex_slots = 14;
-        dedicated_array_unit = -1;
-        dummy_array_tex = 0;
         static constexpr int kDefaultOrder[14] = {6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 5};
         std::memset(unit_order, 0, sizeof(unit_order));
         std::memcpy(unit_order, kDefaultOrder, sizeof(kDefaultOrder));
@@ -595,19 +491,19 @@ struct BatchTexCaps {
 
 static BatchTexCaps g_tex_caps;
 
-static void EnsureTexCapsDetected(int cur_active_unit) {
+static void EnsureTexCapsDetected(int /*cur_active_unit*/) {
     if (g_tex_caps.detected) return;
     dst::gl::EnsureContextFunctionsLoaded();
 
     const char* ver = real_glGetString ? reinterpret_cast<const char*>(real_glGetString(GL_VERSION)) : nullptr;
-    g_tex_caps.is_es3 = v4::IsGlEs3OrNewer(ver);
+    g_tex_caps.is_es3 = IsGlEs3OrNewer(ver);
 
     GLint hw = 16;
     if (real_glGetIntegerv) {
-        v4::DrainGlErrors();
+        DrainGlErrors();
         real_glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &hw);
         if (real_glGetError() != GL_NO_ERROR || hw < 8) {
-            v4::DrainGlErrors();
+            DrainGlErrors();
             hw = 16;
         }
         GLint comb = hw;
@@ -615,54 +511,14 @@ static void EnsureTexCapsDetected(int cur_active_unit) {
         if (real_glGetError() == GL_NO_ERROR && comb >= 8) {
             hw = std::min(hw, comb);
         } else {
-            v4::DrainGlErrors();
+            DrainGlErrors();
         }
     }
     hw = std::max<GLint>(8, std::min<GLint>(kMaxTrackedTexUnits, hw));
     g_tex_caps.hw_tex_units = static_cast<int>(hw);
-    g_tex_caps.has_array_sampler = false;
-    g_tex_caps.dedicated_array_unit = -1;
-    g_tex_caps.dummy_array_tex = 0;
 
-    // On ES 3.0+ with >=20 image units, probe compressed DXT5 GL_TEXTURE_2D_ARRAY support
-    // and keep a 4x4x1 dummy array texture bound on the top dedicated unit (e.g. GL_TEXTURE31).
-    if (g_tex_caps.is_es3 && hw >= 20 &&
-        real_glCompressedTexImage3D && real_glGenTextures && real_glBindTexture &&
-        real_glTexParameteri && real_glActiveTexture && real_glGetError) {
-        const int arr_unit = static_cast<int>(hw) - 1;
-        const int safe_prev_unit = (cur_active_unit >= 0 && cur_active_unit < kMaxTrackedTexUnits) ? cur_active_unit : 0;
-        v4::DrainGlErrors();
-        real_glActiveTexture(GL_TEXTURE0 + arr_unit);
-        GLuint dtex = 0;
-        real_glGenTextures(1, &dtex);
-        if (dtex != 0) {
-            real_glBindTexture(GL_TEXTURE_2D_ARRAY, dtex);
-            real_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, 0);
-            real_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 0);
-            real_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            real_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            real_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            real_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            static const uint8_t kZeroDxt5Block[16] = {0};
-            real_glCompressedTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
-                                        4, 4, 1, 0, 16, kZeroDxt5Block);
-            if (real_glGetError() == GL_NO_ERROR) {
-                g_tex_caps.has_array_sampler = true;
-                g_tex_caps.dedicated_array_unit = arr_unit;
-                g_tex_caps.dummy_array_tex = dtex;
-            } else {
-                real_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-                if (real_glDeleteTextures) real_glDeleteTextures(1, &dtex);
-                v4::DrainGlErrors();
-            }
-        }
-        real_glActiveTexture(GL_TEXTURE0 + safe_prev_unit);
-    }
-
-    const int avail_upper = g_tex_caps.has_array_sampler ? (static_cast<int>(hw) - 1) : static_cast<int>(hw);
-    const int ded = std::max(0, std::min(kMaxDedicatedTexSlots, avail_upper - 6));
-    const int fs_budget = std::max(
-        8, std::min(kMaxBatchTexSlots, static_cast<int>(hw) - 2 - (g_tex_caps.has_array_sampler ? 1 : 0)));
+    const int ded = std::max(0, std::min(kMaxDedicatedTexSlots, static_cast<int>(hw) - 6));
+    const int fs_budget = std::max(8, std::min(kMaxBatchTexSlots, static_cast<int>(hw) - 2));
 
     int cnt = 0;
     for (int i = 0; i < ded && cnt < fs_budget; ++i) {
@@ -679,9 +535,9 @@ static void EnsureTexCapsDetected(int cur_active_unit) {
     g_tex_caps.max_tex_slots = cnt;
     g_tex_caps.detected = true;
 
-    LogMsg("[DSTBatch] Detected texture caps: GL_MAX_TEXTURE_IMAGE_UNITS=%d, max_batch_tex=%d (dedicated=%d, es3=%d, array_unit=%d)",
+    LogMsg("[DSTBatch] Detected texture caps: GL_MAX_TEXTURE_IMAGE_UNITS=%d, max_batch_tex=%d (dedicated=%d, es3=%d)",
            g_tex_caps.hw_tex_units, g_tex_caps.max_tex_slots, g_tex_caps.dedicated_slots,
-           g_tex_caps.is_es3 ? 1 : 0, g_tex_caps.dedicated_array_unit);
+           g_tex_caps.is_es3 ? 1 : 0);
 }
 
 static void AppendSampleTexBinaryTree(std::string& out, int lo, int hi, int indent) {
@@ -778,8 +634,7 @@ static bool FindAnimSamplerBlock(const std::string& orig_fs, size_t& out_main_po
 }
 
 static bool RewriteFragmentShaderForBatchES3(const std::string& raw_orig_fs, int num_tex_slots,
-                                             int num_mat_slots, bool with_array_sampler,
-                                             std::string& out_fs) {
+                                             int num_mat_slots, std::string& out_fs) {
     if (num_tex_slots < 4 || num_tex_slots > kMaxBatchTexSlots) return false;
     if (num_mat_slots != 0 && num_mat_slots != 8 && num_mat_slots != 16) return false;
 
@@ -807,17 +662,7 @@ static bool RewriteFragmentShaderForBatchES3(const std::string& raw_orig_fs, int
         std::snprintf(buf, sizeof(buf), "uniform sampler2D BATCH_TEX%d;\n", i);
         decls += buf;
     }
-    if (with_array_sampler) {
-        decls += "uniform sampler2DArray BATCH_ATLAS_ARR;\n";
-    }
-    decls += "vec4 DstBatchSampleTex(vec2 uv, int s, int layer) {\n";
-    if (with_array_sampler) {
-        decls += "    if (s == 255) {\n"
-                 "        return texture(BATCH_ATLAS_ARR, vec3(uv, float(layer)));\n"
-                 "    }\n";
-    } else {
-        decls += "    (void)layer;\n";
-    }
+    decls += "vec4 DstBatchSampleTex(vec2 uv, int s) {\n";
     decls += "    switch (s) {\n";
     for (int i = 0; i < num_tex_slots; ++i) {
         char buf[80];
@@ -827,10 +672,6 @@ static bool RewriteFragmentShaderForBatchES3(const std::string& raw_orig_fs, int
     decls += "        default: return texture(BATCH_TEX0, uv);\n"
              "    }\n"
              "}\n";
-    // Note: GLSL does not support C `(void)layer;` cast; strip unused warning cleanly without cast:
-    if (!with_array_sampler) {
-        ReplaceAllExact(decls, "    (void)layer;\n", "");
-    }
 
     std::string pre_main = orig_fs.substr(0, main_pos);
     std::string main_hdr_and_pre_if = orig_fs.substr(main_pos, if_pos - main_pos);
@@ -868,7 +709,6 @@ static bool RewriteFragmentShaderForBatchES3(const std::string& raw_orig_fs, int
         "precision highp float;\n"
         "precision highp int;\n"
         "precision lowp sampler2D;\n"
-        "precision lowp sampler2DArray;\n"
         "out vec4 _dst_FragColor;\n";
 
     out_fs.clear();
@@ -878,7 +718,7 @@ static bool RewriteFragmentShaderForBatchES3(const std::string& raw_orig_fs, int
     out_fs.append(decls);
     const size_t new_main_pos = out_fs.size();
     out_fs.append(main_hdr_and_pre_if);
-    out_fs.append("    colour.rgba = DstBatchSampleTex( PS_TEXCOORD.xy, PS_SMI.x, PS_SMI.z );\n");
+    out_fs.append("    colour.rgba = DstBatchSampleTex( PS_TEXCOORD.xy, PS_SMI.x );\n");
     out_fs.append(post_if);
 
     if (num_mat_slots > 0) {
@@ -1059,7 +899,6 @@ static bool RewriteFragmentShaderForBatch(const std::string& orig_fs, int num_te
 static GLuint CompileBatchProgram(ShaderKind kind, const std::string& orig_vs, const std::string& orig_fs,
                                   int cur_active_tex_unit,
                                   int* out_multi_tex_slots, int* out_multi_mat_slots,
-                                  bool* out_uses_array_sampler,
                                   GLuint* out_gpu_prog = nullptr) {
     if (out_gpu_prog) *out_gpu_prog = 0;
     EnsureTexCapsDetected(cur_active_tex_unit);
@@ -1275,39 +1114,38 @@ static GLuint CompileBatchProgram(ShaderKind kind, const std::string& orig_vs, c
     const bool allow_mat = (kind == ShaderKind::Anim || kind == ShaderKind::AnimSkinned);
     const int top_tex = g_tex_caps.max_tex_slots;
 
-    struct Candidate { int tex_slots; int mat_slots; bool es3; bool arr; };
+    struct Candidate { int tex_slots; int mat_slots; bool es3; };
     std::vector<Candidate> cands;
     cands.reserve(12);
 
-    auto push_tex_tier = [&](int tslots, bool es3, bool arr) {
+    auto push_tex_tier = [&](int tslots, bool es3) {
         if (tslots < 8) return;
         if (allow_mat) {
-            cands.push_back(Candidate{tslots, 16, es3, arr});
-            cands.push_back(Candidate{tslots, 8, es3, arr});
+            cands.push_back(Candidate{tslots, 16, es3});
+            cands.push_back(Candidate{tslots, 8, es3});
         }
-        cands.push_back(Candidate{tslots, 0, es3, arr});
+        cands.push_back(Candidate{tslots, 0, es3});
     };
 
     if (g_tex_caps.is_es3) {
-        push_tex_tier(top_tex, true, g_tex_caps.has_array_sampler);
-        if (top_tex > 14) push_tex_tier(14, true, g_tex_caps.has_array_sampler);
+        push_tex_tier(top_tex, true);
+        if (top_tex > 14) push_tex_tier(14, true);
     }
-    if (top_tex > 14) push_tex_tier(top_tex, false, false);
-    if (top_tex >= 14) push_tex_tier(14, false, false);
-    push_tex_tier(10, false, false);
-    push_tex_tier(8, false, false);
+    if (top_tex > 14) push_tex_tier(top_tex, false);
+    if (top_tex >= 14) push_tex_tier(14, false);
+    push_tex_tier(10, false);
+    push_tex_tier(8, false);
 
     for (const Candidate& c : cands) {
         std::string batch_fs;
         const bool ok_rw = c.es3
-            ? RewriteFragmentShaderForBatchES3(orig_fs, c.tex_slots, c.mat_slots, c.arr, batch_fs)
+            ? RewriteFragmentShaderForBatchES3(orig_fs, c.tex_slots, c.mat_slots, batch_fs)
             : RewriteFragmentShaderForBatch(orig_fs, c.tex_slots, c.mat_slots, batch_fs);
         if (ok_rw) {
             GLuint prog = try_compile(c.es3, c.mat_slots > 0, batch_fs);
             if (prog != 0) {
                 if (out_multi_tex_slots) *out_multi_tex_slots = c.tex_slots;
                 if (out_multi_mat_slots) *out_multi_mat_slots = c.mat_slots;
-                if (out_uses_array_sampler) *out_uses_array_sampler = c.arr;
                 if (out_gpu_prog && c.es3 &&
                     (kind == ShaderKind::Anim || kind == ShaderKind::AnimBloom)) {
                     *out_gpu_prog = try_compile_gpu_xform(batch_fs);
@@ -1319,7 +1157,6 @@ static GLuint CompileBatchProgram(ShaderKind kind, const std::string& orig_vs, c
 
     if (out_multi_tex_slots) *out_multi_tex_slots = 0;
     if (out_multi_mat_slots) *out_multi_mat_slots = 0;
-    if (out_uses_array_sampler) *out_uses_array_sampler = false;
     return try_compile(false, false, orig_fs);
 }
 
@@ -1414,7 +1251,6 @@ static void MapProgramUniforms(ProgramState* ps) {
                 ps->b_batch_tex[i] = -1;
             }
         }
-        ps->b_atlas_arr = ps->uses_es3_array_sampler ? real_glGetUniformLocation(bp, "BATCH_ATLAS_ARR") : -1;
         if (ps->multi_mat_slots > 0) {
             ps->b_batch_params = real_glGetUniformLocation(bp, "BATCH_PARAMS");
             if (ps->b_batch_params < 0) ps->b_batch_params = real_glGetUniformLocation(bp, "BATCH_PARAMS[0]");
@@ -1460,7 +1296,6 @@ static void MapProgramUniforms(ProgramState* ps) {
                 g.b_batch_tex[i] = -1;
             }
         }
-        g.b_atlas_arr = ps->uses_es3_array_sampler ? real_glGetUniformLocation(gp, "BATCH_ATLAS_ARR") : -1;
         if (ps->multi_mat_slots > 0) {
             g.b_batch_params = real_glGetUniformLocation(gp, "BATCH_PARAMS");
             if (g.b_batch_params < 0) g.b_batch_params = real_glGetUniformLocation(gp, "BATCH_PARAMS[0]");
@@ -1752,14 +1587,11 @@ struct FrameStats {
     uint64_t profile_sampled_frames = 0;
     uint64_t total_gl_draws = 0;
     uint64_t anim_draws_in = 0;
-    uint64_t pig_draws_in = 0;
     uint64_t batched_draws_in = 0;
     uint64_t pig_batches_out = 0;
     uint64_t pig_verts_out = 0;
     uint64_t total_batch_tex_slots = 0;
     uint64_t total_batch_mat_slots = 0;
-    uint64_t atlas_hits = 0;
-    uint64_t atlas_misses = 0;
     uint64_t suppressed_gl_calls = 0;
     uint64_t batch_cpu_ns = 0;
     uint64_t flush_cpu_ns = 0;
@@ -1947,9 +1779,7 @@ struct ThreadGLState {
     static constexpr uint32_t GROUND_MEGA_INIT_VERTS = 262144u;  // ~5 MB (20B/vert)
     static constexpr uint32_t GROUND_MEGA_MAX_VERTS = 8388608u;  // ~160 MB ceiling (grows lazily)
 
-    BatchMode active_atlas_mode = BatchMode::All;
-    v4::Dxt5DynamicAtlas dxt5_atlas;
-    v4::DynamicRTAtlas rt_atlas;
+    bool last_logged_enabled = true;
 
     FrameStats stats;
 
@@ -1980,8 +1810,6 @@ struct ThreadGLState {
         }
     }
 };
-
-static v4::SharedTexTracking g_tex_tracking;
 
 // Context-owned GL state (DST uses a single active GL context; with Threaded Renderer enabled
 // on Windows, the context is created on the main thread and handed off to the render thread
@@ -2189,7 +2017,7 @@ static void EnsureBatchGLResources() {
     const char* ver = reinterpret_cast<const char*>(real_glGetString(GL_VERSION));
     const char* ren = reinterpret_cast<const char*>(real_glGetString(GL_RENDERER));
     const bool is_gl2 = (ver != nullptr && ver[0] == '2');
-    const bool is_es2 = v4::IsGlEs2Version(ver);
+    const bool is_es2 = IsGlEs2Version(ver);
 
     bool has_u32_idx = !is_es2;
     if (is_es2) {
@@ -2831,7 +2659,6 @@ static void FlushBatch(FlushReason reason) {
     const GLint u_batch_pv = is_gpu ? ps->gpu_prog.b_batch_pv : ps->b_batch_pv;
     const GLint* u_sampler = is_gpu ? ps->gpu_prog.b_sampler : ps->b_sampler;
     const GLint* u_batch_tex = is_gpu ? ps->gpu_prog.b_batch_tex : ps->b_batch_tex;
-    const GLint u_atlas_arr = is_gpu ? ps->gpu_prog.b_atlas_arr : ps->b_atlas_arr;
     const GLint u_colour_xform = is_gpu ? ps->gpu_prog.b_colour_xform : ps->b_colour_xform;
     const GLint u_params = is_gpu ? ps->gpu_prog.b_params : ps->b_params;
     const GLint u_batch_params = is_gpu ? ps->gpu_prog.b_batch_params : ps->b_batch_params;
@@ -2885,9 +2712,6 @@ static void FlushBatch(FlushReason reason) {
                 if (u_batch_tex[i] >= 0) {
                     real_glUniform1i(u_batch_tex[i], g_tex_caps.unit_order[i]);
                 }
-            }
-            if (u_atlas_arr >= 0 && g_tex_caps.dedicated_array_unit >= 6) {
-                real_glUniform1i(u_atlas_arr, g_tex_caps.dedicated_array_unit);
             }
             tex_uniforms_bound = true;
         }
@@ -3230,13 +3054,6 @@ static inline uint32_t ReadSrcIdx(bool is_indexed, GLint first, size_t elem_size
 #define DST_NOINLINE
 #endif
 
-struct DrawAtlasSlot {
-    const AtlasUvRemap* uv = nullptr;
-    GLuint eff_tex = 0;
-    uint8_t layer = 0;
-    bool use_array = false;
-};
-
 static DST_NOINLINE int ResolveTexSlotDirectSlow(GLuint tex, int max_slots, bool& tex_overflow) {
     if (tex < kFastTexSlots) {
         const uint32_t stamp = tl.tex_slot_stamp[tex];
@@ -3262,15 +3079,6 @@ static DST_NOINLINE int ResolveTexSlotDirectSlow(GLuint tex, int max_slots, bool
     return 0;
 }
 
-static DST_NOINLINE void NoteAtlasMissSlow(BatchMode bmode, GLuint t) {
-    if (t == 0) return;
-    if (bmode == BatchMode::Dxt5Atlas) {
-        tl.dxt5_atlas.NoteCandidate(t);
-    } else if (bmode == BatchMode::RtAtlas) {
-        tl.rt_atlas.NoteCandidate(t, tl.stats.frames);
-    }
-}
-
 static DST_FORCEINLINE int ResolveTexSlot(const GLuint draw_tex[3], int os, int max_slots, int local_slot[3], bool& tex_overflow) {
     int slot_idx = local_slot[os];
     if (slot_idx >= 0) return slot_idx;
@@ -3279,64 +3087,6 @@ static DST_FORCEINLINE int ResolveTexSlot(const GLuint draw_tex[3], int os, int 
         local_slot[os] = slot_idx;
     }
     return slot_idx;
-}
-
-template <bool UseAtlas>
-static DST_FORCEINLINE uint8_t ResolveTexAndUVT(const GLuint draw_tex[3], const DrawAtlasSlot atlas_slots[3],
-                                                BatchMode bmode, int os, int max_slots,
-                                                int local_slot[3], int local_atlas_slot[3], bool noted_os[3],
-                                                float& io_u, float& io_v, uint8_t& out_layer,
-                                                uint64_t& draw_hits, uint64_t& draw_misses,
-                                                bool& tex_overflow) {
-    out_layer = 0;
-    if (!UseAtlas) {
-        return static_cast<uint8_t>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
-    }
-
-    const DrawAtlasSlot& as = atlas_slots[os];
-    if (as.uv != nullptr) {
-        if (io_u >= -0.001f && io_u <= 1.001f && io_v >= -0.001f && io_v <= 1.001f) {
-            const AtlasUvRemap& ar = *as.uv;
-            const float cu = (io_u < ar.min_u) ? ar.min_u : ((io_u > ar.max_u) ? ar.max_u : io_u);
-            const float cv = (io_v < ar.min_v) ? ar.min_v : ((io_v > ar.max_v) ? ar.max_v : io_v);
-            io_u = ar.u0 + cu * ar.du;
-            io_v = ar.v0 + cv * ar.dv;
-            draw_hits++;
-            if (as.use_array) {
-                out_layer = as.layer;
-                return kArrayAtlasSlotSentinel;
-            }
-            int slot_idx = local_atlas_slot[os];
-            if (slot_idx >= 0) return static_cast<uint8_t>(slot_idx);
-            slot_idx = ResolveTexSlotDirectSlow(as.eff_tex, max_slots, tex_overflow);
-            if (!tex_overflow) {
-                local_atlas_slot[os] = slot_idx;
-            }
-            return static_cast<uint8_t>(slot_idx);
-        }
-    } else if (!noted_os[os]) {
-        noted_os[os] = true;
-        NoteAtlasMissSlow(bmode, draw_tex[os]);
-    }
-
-    draw_misses++;
-    return static_cast<uint8_t>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
-}
-
-static DST_FORCEINLINE uint8_t ResolveTexAndUV(const GLuint draw_tex[3], const DrawAtlasSlot atlas_slots[3],
-                                               bool use_atlas, BatchMode bmode, int os, int max_slots,
-                                               int local_slot[3], int local_atlas_slot[3], bool noted_os[3],
-                                               float& io_u, float& io_v, uint8_t& out_layer,
-                                               uint64_t& draw_hits, uint64_t& draw_misses,
-                                               bool& tex_overflow) {
-    if (use_atlas) {
-        return ResolveTexAndUVT<true>(draw_tex, atlas_slots, bmode, os, max_slots,
-                                      local_slot, local_atlas_slot, noted_os, io_u, io_v, out_layer,
-                                      draw_hits, draw_misses, tex_overflow);
-    }
-    return ResolveTexAndUVT<false>(draw_tex, atlas_slots, bmode, os, max_slots,
-                                   local_slot, local_atlas_slot, noted_os, io_u, io_v, out_layer,
-                                   draw_hits, draw_misses, tex_overflow);
 }
 
 static DST_NOINLINE RemapSlot* GrowRemapTableSlow(uint32_t src_v, size_t& out_sz) {
@@ -3348,16 +3098,14 @@ static DST_NOINLINE RemapSlot* GrowRemapTableSlow(uint32_t src_v, size_t& out_sz
     return tl.remap.data();
 }
 
-template <bool UseAtlas, bool IsTriStrip>
+template <bool IsTriStrip>
 static void PackIndexed16NonSkinned(
     const uint16_t* idx16, GLsizei count,
     const uint8_t* raw_verts_base, size_t vbo_avail_bytes, size_t stride,
-    const float* mw, bool triple, int max_slots, BatchMode bmode, uint8_t out_m_u8,
-    const GLuint draw_tex[3], const DrawAtlasSlot atlas_slots[3],
-    int local_slot[3], int local_atlas_slot[3], bool noted_os[3],
+    const float* mw, bool triple, int max_slots, uint8_t out_m_u8,
+    const GLuint draw_tex[3], int local_slot[3],
     uint32_t cur_gen, BatchVertex* v_base, uint32_t* i_base,
-    size_t& v_cnt, size_t& i_cnt,
-    uint64_t& draw_atlas_hits, uint64_t& draw_atlas_misses, bool& tex_overflow) {
+    size_t& v_cnt, size_t& i_cnt, bool& tex_overflow) {
 
 #if DST_BATCH_SSE2
     const __m128 col0 = _mm_setr_ps(mw[0], mw[1], mw[2], 0.0f);
@@ -3377,8 +3125,6 @@ static void PackIndexed16NonSkinned(
     size_t remap_sz = tl.remap.size();
     size_t vc = v_cnt;
     size_t ic = i_cnt;
-    uint64_t hits = draw_atlas_hits;
-    uint64_t misses = draw_atlas_misses;
 
     uint32_t prev0 = 0, prev1 = 0;
     for (GLsizei i = 0; i < count; ++i) {
@@ -3422,14 +3168,10 @@ static void PackIndexed16NonSkinned(
             }
 #endif
             const float sampler_idx = FastSamplerIdx(raw_u);
-            float u = raw_u - 2.0f * sampler_idx;
+            const float u = raw_u - 2.0f * sampler_idx;
             const int os = (sampler_idx < 0.5f) ? 0
                                                 : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-            uint8_t layer = 0;
-            const uint8_t s_idx = ResolveTexAndUVT<UseAtlas>(
-                draw_tex, atlas_slots, bmode, os, max_slots,
-                local_slot, local_atlas_slot, noted_os, u, v, layer,
-                hits, misses, tex_overflow);
+            const uint8_t s_idx = static_cast<uint8_t>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
             if (tex_overflow) break;
 
             dst_idx = static_cast<uint32_t>(vc);
@@ -3441,13 +3183,13 @@ static void PackIndexed16NonSkinned(
             _mm_storeu_ps(&out_v.wx, wpos);
             out_v.u = u;
             out_v.v = v;
-            out_v.sm = PackedSM{s_idx, out_m_u8, layer, 0};
+            out_v.sm = PackedSM{s_idx, out_m_u8, 0, 0};
 #else
             out_v = BatchVertex{
                 mw0 * px + mw4 * py + mw12,
                 mw1 * px + mw5 * py + mw13,
                 mw2 * px + mw6 * py + mw14,
-                u, v, PackedSM{s_idx, out_m_u8, layer, 0}
+                u, v, PackedSM{s_idx, out_m_u8, 0, 0}
             };
 #endif
             slot.gen = cur_gen;
@@ -3475,8 +3217,6 @@ static void PackIndexed16NonSkinned(
 
     v_cnt = vc;
     i_cnt = ic;
-    draw_atlas_hits = hits;
-    draw_atlas_misses = misses;
 }
 
 static inline void MaterializeLinearIndices(uint32_t* i_base, size_t n_verts) {
@@ -3485,15 +3225,12 @@ static inline void MaterializeLinearIndices(uint32_t* i_base, size_t n_verts) {
     }
 }
 
-template <bool UseAtlas>
 static void PackLinearNonSkinned(
     GLint first, GLsizei count,
     const uint8_t* raw_verts_base, size_t vbo_avail_bytes, size_t stride,
-    const float* mw, bool triple, bool use_multi_tex, int max_slots, BatchMode bmode, uint8_t out_m_u8,
-    const GLuint draw_tex[3], const DrawAtlasSlot atlas_slots[3],
-    int local_slot[3], int local_atlas_slot[3], bool noted_os[3],
-    BatchVertex* dst_v,
-    uint64_t& draw_atlas_hits, uint64_t& draw_atlas_misses, bool& tex_overflow) {
+    const float* mw, bool triple, bool use_multi_tex, int max_slots, uint8_t out_m_u8,
+    const GLuint draw_tex[3], int local_slot[3],
+    BatchVertex* dst_v, bool& tex_overflow) {
 
 #if DST_BATCH_SSE2
     const __m128 col0 = _mm_setr_ps(mw[0], mw[1], mw[2], 0.0f);
@@ -3510,11 +3247,8 @@ static void PackLinearNonSkinned(
     const bool all_in_bounds = (last_byte_end <= vbo_avail_bytes);
     const bool fast_stride16 = (stride == 16u && all_in_bounds);
 
-    uint64_t hits = draw_atlas_hits;
-    uint64_t misses = draw_atlas_misses;
-
 #if DST_BATCH_SSE2
-    if (!UseAtlas && use_multi_tex && fast_stride16) {
+    if (use_multi_tex && fast_stride16) {
         const uint8_t* src_ptr = raw_verts_base + (static_cast<size_t>(first) << 4);
         int os0_slot = local_slot[0];
         PackedSM sm0{static_cast<uint8_t>(os0_slot >= 0 ? os0_slot : 0), out_m_u8, 0, 0};
@@ -3618,8 +3352,6 @@ static void PackLinearNonSkinned(
                 src_ptr += 16;
             }
         }
-        draw_atlas_hits = hits;
-        draw_atlas_misses = misses;
         return;
     }
 #endif
@@ -3637,7 +3369,7 @@ static void PackLinearNonSkinned(
         alignas(16) float uv_tmp[4];
         _mm_store_ps(uv_tmp, xyuv);
         const float raw_u = uv_tmp[2];
-        float v = uv_tmp[3];
+        const float v = uv_tmp[3];
 #else
         float xyuv[4] = {0, 0, 0, 0};
         if (all_in_bounds || byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
@@ -3646,19 +3378,15 @@ static void PackLinearNonSkinned(
         const float px = xyuv[0];
         const float py = xyuv[1];
         const float raw_u = xyuv[2];
-        float v = xyuv[3];
+        const float v = xyuv[3];
 #endif
         const float sampler_idx = FastSamplerIdx(raw_u);
-        float u = raw_u - 2.0f * sampler_idx;
+        const float u = raw_u - 2.0f * sampler_idx;
         uint8_t out_s = static_cast<uint8_t>(sampler_idx >= 0.0f ? sampler_idx : 0.0f);
-        uint8_t out_layer = 0;
         if (use_multi_tex) {
             const int os = (sampler_idx < 0.5f) ? 0
                                                 : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-            out_s = ResolveTexAndUVT<UseAtlas>(
-                draw_tex, atlas_slots, bmode, os, max_slots,
-                local_slot, local_atlas_slot, noted_os, u, v, out_layer,
-                hits, misses, tex_overflow);
+            out_s = static_cast<uint8_t>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
             if (tex_overflow) break;
         }
 #if DST_BATCH_SSE2
@@ -3668,19 +3396,16 @@ static void PackLinearNonSkinned(
         _mm_storeu_ps(&out_v.wx, wpos);
         out_v.u = u;
         out_v.v = v;
-        out_v.sm = PackedSM{out_s, out_m_u8, out_layer, 0};
+        out_v.sm = PackedSM{out_s, out_m_u8, 0, 0};
 #else
         dst_v[i] = BatchVertex{
             mw0 * px + mw4 * py + mw12,
             mw1 * px + mw5 * py + mw13,
             mw2 * px + mw6 * py + mw14,
-            u, v, PackedSM{out_s, out_m_u8, out_layer, 0}
+            u, v, PackedSM{out_s, out_m_u8, 0, 0}
         };
 #endif
     }
-
-    draw_atlas_hits = hits;
-    draw_atlas_misses = misses;
 }
 
 static inline bool TryDecodeIndexedQuad16(const uint8_t* raw_idx, uint32_t out_sv[4], uint32_t out_qi[6]) {
@@ -3748,12 +3473,12 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
 
     if (ps->kind == ShaderKind::Ground) {
         static int s_gnd_reject_logs = 0;
-        const BatchMode gmode = static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed));
-        if (gmode == BatchMode::Off || gmode == BatchMode::Telemetry ||
+        const bool batch_on = g_batch_enabled.load(std::memory_order_relaxed);
+        if (!batch_on ||
             is_indexed || mode != GL_TRIANGLES || count <= 0 || first < 0 ||
             tl.bound_vao != 0 || ps->ground_pos_loc < 0 || ps->ground_uv_loc < 0 ||
             ps->ground_pos_loc >= 16 || ps->ground_uv_loc >= 16) {
-            if (gmode != BatchMode::Off && gmode != BatchMode::Telemetry && s_gnd_reject_logs < 3) {
+            if (batch_on && s_gnd_reject_logs < 3) {
                 ++s_gnd_reject_logs;
                 LogMsg("[DSTBatch] Ground reject(1): prog=%u idx=%d mode=0x%x first=%d cnt=%d vao=%u pos_loc=%d uv_loc=%d",
                        ps->orig_prog, is_indexed ? 1 : 0, mode, first, count, tl.bound_vao,
@@ -3865,20 +3590,8 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
     tl.stats.anim_draws_in++;
     tl.stats.kind_in[static_cast<int>(ps->kind)]++;
 
-    const BatchMode bmode = static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed));
-    if (bmode == BatchMode::Off || bmode == BatchMode::Telemetry) {
+    if (!g_batch_enabled.load(std::memory_order_relaxed)) {
         return fallback_with_orig_uniforms(ps);
-    }
-    if (bmode == BatchMode::Pigman) {
-        const int unit0 = ps->sampler_unit[0];
-        const GLuint tex0 = (unit0 >= 0 && unit0 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[unit0] : 0;
-        const bool is_pig = IsPigmanTex(tex0);
-        if (is_pig) {
-            tl.stats.pig_draws_in++;
-        } else {
-            FlushBatch(FlushReason::NonPigOrOther);
-            return fallback_with_orig_uniforms(ps);
-        }
     }
 
     if (ps->batch_prog == 0 || ps->orig_pos2d_uv_loc < 0 || ps->orig_pos2d_uv_loc >= 16) {
@@ -4038,8 +3751,6 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         }
     }
 
-    const bool use_atlas = use_multi_tex && (bmode == BatchMode::Dxt5Atlas || bmode == BatchMode::RtAtlas);
-
     if (!tl.gl_res_initialized) {
         EnsureBatchGLResources();
     }
@@ -4047,7 +3758,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
     // Zero-vertex-loop GPU-transform fast-path (ES3.1 Mega-VBO + instanced MatrixW + glMultiDrawArraysIndirectEXT).
     bool can_gpu = false;
     uint32_t gpu_v_first = 0;
-    if (tl.gpu_xform_ready && !use_atlas && use_multi_tex && !is_skinned && !is_indexed &&
+    if (tl.gpu_xform_ready && use_multi_tex && !is_skinned && !is_indexed &&
         mode == GL_TRIANGLES && ps->gpu_prog.prog != 0 && attr.vbo != 0 &&
         stride == 16u && (vbo_byte_off & 15u) == 0u && vbo_sb != nullptr && !vbo_sb->mega_dynamic) {
         if (vbo_sb->mega_gen != vbo_sb->data_gen || vbo_sb->mega_epoch != tl.mega_vbo_epoch) {
@@ -4207,72 +3918,6 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
     if (tl.batch_active && tl.batch_is_gpu) {
         FlushBatch(FlushReason::StateChange);
     }
-    DrawAtlasSlot atlas_slots[3];
-    if (use_atlas) {
-        const int num_check_slots = triple ? 3 : 2;
-        const uint64_t cur_frame = tl.stats.frames;
-        if (bmode == BatchMode::Dxt5Atlas) {
-            if (!tl.dxt5_atlas.ready && !tl.dxt5_atlas.disabled) {
-                EnsureTexCapsDetected(tl.active_tex_unit);
-                tl.dxt5_atlas.EnsureInit(tl.active_tex_unit, tl.bound_tex_2d,
-                                         ps->uses_es3_array_sampler && g_tex_caps.has_array_sampler,
-                                         g_tex_caps.dedicated_array_unit,
-                                         g_tex_caps.dummy_array_tex);
-            }
-            if (tl.dxt5_atlas.ready) {
-                const bool arr_active = tl.dxt5_atlas.use_array_tex && ps->uses_es3_array_sampler;
-                for (int i = 0; i < num_check_slots; ++i) {
-                    const GLuint t = draw_tex[i];
-                    if (i > 0 && t == draw_tex[0]) {
-                        atlas_slots[i] = atlas_slots[0];
-                        continue;
-                    }
-                    atlas_slots[i].eff_tex = t;
-                    if (t != 0 && !tl.dxt5_atlas.IsAtlasTex(t)) {
-                        v4::Dxt5AtlasEntry* ae = tl.dxt5_atlas.FindResident(t);
-                        if (ae != nullptr) {
-                            if (ae->generation == g_tex_tracking.GetTexGenLockFree(t)) {
-                                if (ae->last_used_frame != cur_frame) ae->last_used_frame = cur_frame;
-                                atlas_slots[i].uv = &ae->uv;
-                                if (arr_active) {
-                                    atlas_slots[i].use_array = true;
-                                    atlas_slots[i].layer = static_cast<uint8_t>(ae->page);
-                                } else {
-                                    atlas_slots[i].eff_tex = tl.dxt5_atlas.pages[ae->page].gl_tex;
-                                }
-                            } else {
-                                tl.dxt5_atlas.InvalidateTexture(t);
-                            }
-                        }
-                    }
-                }
-            }
-        } else if (bmode == BatchMode::RtAtlas) {
-            if (tl.rt_atlas.ready) {
-                for (int i = 0; i < num_check_slots; ++i) {
-                    const GLuint t = draw_tex[i];
-                    if (i > 0 && t == draw_tex[0]) {
-                        atlas_slots[i] = atlas_slots[0];
-                        continue;
-                    }
-                    atlas_slots[i].eff_tex = t;
-                    if (t != 0 && t != tl.rt_atlas.rt_tex) {
-                        v4::RtAtlasEntry* ae = tl.rt_atlas.FindResident(t);
-                        if (ae != nullptr) {
-                            if (ae->generation == g_tex_tracking.GetTexGenLockFree(t)) {
-                                if (ae->last_used_frame != cur_frame) ae->last_used_frame = cur_frame;
-                                atlas_slots[i].uv = &ae->uv;
-                                atlas_slots[i].eff_tex = tl.rt_atlas.rt_tex;
-                            } else {
-                                tl.rt_atlas.InvalidateTexture(t);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    bool noted_os[3] = {false, false, false};
 
     uint32_t quad_sv[4];
     uint32_t quad_qi[6] = {0, 1, 2, 1, 3, 2};
@@ -4364,9 +4009,6 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         }
 
         int local_slot[3] = {-1, -1, -1};
-        int local_atlas_slot[3] = {-1, -1, -1};
-        uint64_t draw_atlas_hits = 0;
-        uint64_t draw_atlas_misses = 0;
         bool tex_overflow = false;
 
         if (is_fast_quad) {
@@ -4420,81 +4062,43 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
 
                 if (uniform_os >= 0) {
                     PackedSM shared_sm{uniform_sidx, out_m_u8, 0, 0};
-                    __m128 vv = r3;
-                    bool can_use_uniform = true;
+                    const __m128 vv = r3;
 
                     if (use_multi_tex) {
-                        if (use_atlas && atlas_slots[uniform_os].uv != nullptr) {
-                            const __m128 vmin_chk = _mm_set1_ps(-0.001f);
-                            const __m128 vmax_chk = _mm_set1_ps(1.001f);
-                            const __m128 ok_uv = _mm_and_ps(
-                                _mm_and_ps(_mm_cmpge_ps(vu, vmin_chk), _mm_cmple_ps(vu, vmax_chk)),
-                                _mm_and_ps(_mm_cmpge_ps(vv, vmin_chk), _mm_cmple_ps(vv, vmax_chk)));
-                            if (_mm_movemask_ps(ok_uv) == 0xF) {
-                                const AtlasUvRemap& ar = *atlas_slots[uniform_os].uv;
-                                const __m128 cu = _mm_min_ps(_mm_max_ps(vu, _mm_set1_ps(ar.min_u)), _mm_set1_ps(ar.max_u));
-                                const __m128 cv = _mm_min_ps(_mm_max_ps(vv, _mm_set1_ps(ar.min_v)), _mm_set1_ps(ar.max_v));
-                                vu = _mm_add_ps(_mm_set1_ps(ar.u0), _mm_mul_ps(cu, _mm_set1_ps(ar.du)));
-                                vv = _mm_add_ps(_mm_set1_ps(ar.v0), _mm_mul_ps(cv, _mm_set1_ps(ar.dv)));
-                                draw_atlas_hits += 4;
-                                if (atlas_slots[uniform_os].use_array) {
-                                    shared_sm = PackedSM{kArrayAtlasSlotSentinel, out_m_u8, atlas_slots[uniform_os].layer, 0};
-                                } else {
-                                    int s_idx = local_atlas_slot[uniform_os];
-                                    if (s_idx < 0) {
-                                        s_idx = ResolveTexSlotDirectSlow(atlas_slots[uniform_os].eff_tex, max_slots, tex_overflow);
-                                        if (!tex_overflow) local_atlas_slot[uniform_os] = s_idx;
-                                    }
-                                    shared_sm = PackedSM{static_cast<uint8_t>(s_idx), out_m_u8, 0, 0};
-                                }
-                            } else {
-                                can_use_uniform = false;
-                            }
-                        } else {
-                            if (use_atlas) {
-                                if (!noted_os[uniform_os]) {
-                                    noted_os[uniform_os] = true;
-                                    NoteAtlasMissSlow(bmode, draw_tex[uniform_os]);
-                                }
-                                draw_atlas_misses += 4;
-                            }
-                            const int s_idx = ResolveTexSlot(draw_tex, uniform_os, max_slots, local_slot, tex_overflow);
-                            shared_sm = PackedSM{static_cast<uint8_t>(s_idx), out_m_u8, 0, 0};
-                        }
+                        const int s_idx = ResolveTexSlot(draw_tex, uniform_os, max_slots, local_slot, tex_overflow);
+                        shared_sm = PackedSM{static_cast<uint8_t>(s_idx), out_m_u8, 0, 0};
                     }
 
-                    if (can_use_uniform) {
-                        simd_quad_done = true;
-                        if (!tex_overflow) {
-                            const __m128 vwx = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(mw0), r0),
-                                                                     _mm_mul_ps(_mm_set1_ps(mw4), r1)),
-                                                          _mm_set1_ps(mw12));
-                            const __m128 vwy = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(mw1), r0),
-                                                                     _mm_mul_ps(_mm_set1_ps(mw5), r1)),
-                                                          _mm_set1_ps(mw13));
-                            const __m128 vwz = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(mw2), r0),
-                                                                     _mm_mul_ps(_mm_set1_ps(mw6), r1)),
-                                                          _mm_set1_ps(mw14));
-                            alignas(16) float wx4[4], wy4[4], wz4[4], u4[4], v4[4];
-                            _mm_store_ps(wx4, vwx);
-                            _mm_store_ps(wy4, vwy);
-                            _mm_store_ps(wz4, vwz);
-                            _mm_store_ps(u4, vu);
-                            _mm_store_ps(v4, vv);
-                            for (int k = 0; k < 4; ++k) {
-                                dst_v[k] = BatchVertex{wx4[k], wy4[k], wz4[k], u4[k], v4[k], shared_sm};
-                            }
-                            const uint32_t b = static_cast<uint32_t>(saved_verts);
-                            uint32_t* dst_i = i_base + saved_indices;
-                            dst_i[0] = b + quad_qi[0];
-                            dst_i[1] = b + quad_qi[1];
-                            dst_i[2] = b + quad_qi[2];
-                            dst_i[3] = b + quad_qi[3];
-                            dst_i[4] = b + quad_qi[4];
-                            dst_i[5] = b + quad_qi[5];
-                            tl.verts_count = saved_verts + 4;
-                            tl.indices_count = saved_indices + 6;
+                    simd_quad_done = true;
+                    if (!tex_overflow) {
+                        const __m128 vwx = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(mw0), r0),
+                                                                 _mm_mul_ps(_mm_set1_ps(mw4), r1)),
+                                                      _mm_set1_ps(mw12));
+                        const __m128 vwy = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(mw1), r0),
+                                                                 _mm_mul_ps(_mm_set1_ps(mw5), r1)),
+                                                      _mm_set1_ps(mw13));
+                        const __m128 vwz = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(mw2), r0),
+                                                                 _mm_mul_ps(_mm_set1_ps(mw6), r1)),
+                                                      _mm_set1_ps(mw14));
+                        alignas(16) float wx4[4], wy4[4], wz4[4], u4[4], v4[4];
+                        _mm_store_ps(wx4, vwx);
+                        _mm_store_ps(wy4, vwy);
+                        _mm_store_ps(wz4, vwz);
+                        _mm_store_ps(u4, vu);
+                        _mm_store_ps(v4, vv);
+                        for (int k = 0; k < 4; ++k) {
+                            dst_v[k] = BatchVertex{wx4[k], wy4[k], wz4[k], u4[k], v4[k], shared_sm};
                         }
+                        const uint32_t b = static_cast<uint32_t>(saved_verts);
+                        uint32_t* dst_i = i_base + saved_indices;
+                        dst_i[0] = b + quad_qi[0];
+                        dst_i[1] = b + quad_qi[1];
+                        dst_i[2] = b + quad_qi[2];
+                        dst_i[3] = b + quad_qi[3];
+                        dst_i[4] = b + quad_qi[4];
+                        dst_i[5] = b + quad_qi[5];
+                        tl.verts_count = saved_verts + 4;
+                        tl.indices_count = saved_indices + 6;
                     }
                 }
             }
@@ -4517,17 +4121,13 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     const float sampler_idx = FastSamplerIdx(raw_u);
                     u4[k] = raw_u - 2.0f * sampler_idx;
                     uint8_t out_s = static_cast<uint8_t>(sampler_idx >= 0.0f ? sampler_idx : 0.0f);
-                    uint8_t out_layer = 0;
                     if (use_multi_tex) {
                         const int os = (sampler_idx < 0.5f) ? 0
                                                             : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-                        out_s = ResolveTexAndUV(
-                            draw_tex, atlas_slots, use_atlas, bmode, os, max_slots,
-                            local_slot, local_atlas_slot, noted_os, u4[k], v4[k], out_layer,
-                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
+                        out_s = static_cast<uint8_t>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
                         if (tex_overflow) break;
                     }
-                    sm4[k] = PackedSM{out_s, out_m_u8, out_layer, 0};
+                    sm4[k] = PackedSM{out_s, out_m_u8, 0, 0};
                 }
 
                 if (!tex_overflow) {
@@ -4555,19 +4155,10 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
             // Fast-Path 2: Non-indexed linear vertices (no remap needed)
             BatchVertex* dst_v = v_base + saved_verts;
             if (!is_skinned) {
-                if (use_atlas) {
-                    PackLinearNonSkinned<true>(
-                        first, count, raw_verts_base, vbo_avail_bytes, stride,
-                        ps->matrix_w, triple, use_multi_tex, max_slots, bmode, out_m_u8,
-                        draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
-                        dst_v, draw_atlas_hits, draw_atlas_misses, tex_overflow);
-                } else {
-                    PackLinearNonSkinned<false>(
-                        first, count, raw_verts_base, vbo_avail_bytes, stride,
-                        ps->matrix_w, triple, use_multi_tex, max_slots, bmode, out_m_u8,
-                        draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
-                        dst_v, draw_atlas_hits, draw_atlas_misses, tex_overflow);
-                }
+                PackLinearNonSkinned(
+                    first, count, raw_verts_base, vbo_avail_bytes, stride,
+                    ps->matrix_w, triple, use_multi_tex, max_slots, out_m_u8,
+                    draw_tex, local_slot, dst_v, tex_overflow);
             } else {
                 const float* xf = ps->fastanim_xform;
                 const float xf0 = xf[0], xf1 = xf[1], xf2 = xf[2];
@@ -4589,18 +4180,14 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     const float raw_v = xyuv[3];
 
                     const float sampler_idx = FastSamplerIdx(raw_u);
-                    float u = raw_u - 2.0f * sampler_idx;
+                    const float u = raw_u - 2.0f * sampler_idx;
                     const float bone_idx_f = std::floor((raw_v + 0.5f) * 0.5f);
-                    float v = raw_v - 2.0f * bone_idx_f;
+                    const float v = raw_v - 2.0f * bone_idx_f;
                     uint8_t out_s = static_cast<uint8_t>(sampler_idx >= 0.0f ? sampler_idx : 0.0f);
-                    uint8_t out_layer = 0;
                     if (use_multi_tex) {
                         const int os = (sampler_idx < 0.5f) ? 0
                                                             : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-                        out_s = ResolveTexAndUV(
-                            draw_tex, atlas_slots, use_atlas, bmode, os, max_slots,
-                            local_slot, local_atlas_slot, noted_os, u, v, out_layer,
-                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
+                        out_s = static_cast<uint8_t>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
                         if (tex_overflow) break;
                     }
                     int bi = static_cast<int>(bone_idx_f);
@@ -4616,7 +4203,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                         xf0 * lx + xf4 * ly + xf12,
                         xf1 * lx + xf5 * ly + xf13,
                         xf2 * lx + xf6 * ly + xf14,
-                        u, v, PackedSM{out_s, out_m_u8, out_layer, 0}
+                        u, v, PackedSM{out_s, out_m_u8, 0, 0}
                     };
                 }
             }
@@ -4674,37 +4261,17 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
             if (elem_size == 2 && !is_skinned && use_multi_tex) {
                 const uint16_t* idx16 = reinterpret_cast<const uint16_t*>(raw_idx);
                 if (mode == GL_TRIANGLES) {
-                    if (use_atlas) {
-                        PackIndexed16NonSkinned<true, false>(
-                            idx16, count, raw_verts_base, vbo_avail_bytes, stride,
-                            ps->matrix_w, triple, max_slots, bmode, out_m_u8,
-                            draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
-                            cur_gen, v_base, i_base, v_cnt, i_cnt,
-                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
-                    } else {
-                        PackIndexed16NonSkinned<false, false>(
-                            idx16, count, raw_verts_base, vbo_avail_bytes, stride,
-                            ps->matrix_w, triple, max_slots, bmode, out_m_u8,
-                            draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
-                            cur_gen, v_base, i_base, v_cnt, i_cnt,
-                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
-                    }
+                    PackIndexed16NonSkinned<false>(
+                        idx16, count, raw_verts_base, vbo_avail_bytes, stride,
+                        ps->matrix_w, triple, max_slots, out_m_u8,
+                        draw_tex, local_slot,
+                        cur_gen, v_base, i_base, v_cnt, i_cnt, tex_overflow);
                 } else {
-                    if (use_atlas) {
-                        PackIndexed16NonSkinned<true, true>(
-                            idx16, count, raw_verts_base, vbo_avail_bytes, stride,
-                            ps->matrix_w, triple, max_slots, bmode, out_m_u8,
-                            draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
-                            cur_gen, v_base, i_base, v_cnt, i_cnt,
-                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
-                    } else {
-                        PackIndexed16NonSkinned<false, true>(
-                            idx16, count, raw_verts_base, vbo_avail_bytes, stride,
-                            ps->matrix_w, triple, max_slots, bmode, out_m_u8,
-                            draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
-                            cur_gen, v_base, i_base, v_cnt, i_cnt,
-                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
-                    }
+                    PackIndexed16NonSkinned<true>(
+                        idx16, count, raw_verts_base, vbo_avail_bytes, stride,
+                        ps->matrix_w, triple, max_slots, out_m_u8,
+                        draw_tex, local_slot,
+                        cur_gen, v_base, i_base, v_cnt, i_cnt, tex_overflow);
                 }
             } else {
                 const float* mw = ps->matrix_w;
@@ -4764,19 +4331,15 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     }
 
                     uint8_t out_s = static_cast<uint8_t>(sampler_idx >= 0.0f ? sampler_idx : 0.0f);
-                    uint8_t out_layer = 0;
                     if (use_multi_tex) {
                         const int os = (sampler_idx < 0.5f) ? 0
                                                             : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-                        out_s = ResolveTexAndUV(
-                            draw_tex, atlas_slots, use_atlas, bmode, os, max_slots,
-                            local_slot, local_atlas_slot, noted_os, u, v, out_layer,
-                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
+                        out_s = static_cast<uint8_t>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
                         if (tex_overflow) return 0;
                     }
 
                     const uint32_t dst_idx = static_cast<uint32_t>(v_cnt);
-                    v_base[v_cnt++] = BatchVertex{wx, wy, wz, u, v, PackedSM{out_s, out_m_u8, out_layer, 0}};
+                    v_base[v_cnt++] = BatchVertex{wx, wy, wz, u, v, PackedSM{out_s, out_m_u8, 0, 0}};
                     slot.gen = cur_gen;
                     slot.dst = dst_idx;
                     return dst_idx;
@@ -4866,8 +4429,6 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         if (is_fast_quad) tl.stats.path_quad_draws++;
         else if (!is_indexed) tl.stats.path_lin_draws++;
         else tl.stats.path_idx_draws++;
-        tl.stats.atlas_hits += draw_atlas_hits;
-        tl.stats.atlas_misses += draw_atlas_misses;
         break;
     }
 
@@ -4893,11 +4454,11 @@ void Init() {
     } else {
         RefreshProfileFromFile();
     }
-    RefreshModeFromEnvOrFile();
-    tl.active_atlas_mode = static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed));
+    RefreshEnabledFromEnvOrFile();
+    tl.last_logged_enabled = g_batch_enabled.load(std::memory_order_relaxed);
     tl.profile_this_frame = g_profile_cpu.load(std::memory_order_relaxed);
-    LogMsg("[DSTBatch] V3/V4 Unified Initialized (mode=%s, dynamic multi-texture up to %d-slot + %d-mat + hot-switch dxt5_atlas/rt_atlas, profile=%s[1/%llu])",
-           ModeName(tl.active_atlas_mode), kMaxBatchTexSlots, kMaxBatchMatSlots,
+    LogMsg("[DSTBatch] V3 Initialized (enabled=%s, dynamic multi-texture up to %d-slot + %d-mat, profile=%s[1/%llu])",
+           tl.last_logged_enabled ? "on" : "off", kMaxBatchTexSlots, kMaxBatchMatSlots,
            tl.profile_this_frame ? "on" : "off",
            static_cast<unsigned long long>(kProfileSampleMask + 1ULL));
 }
@@ -4949,8 +4510,6 @@ void OnContextReset() {
     if (++tl.ground_mega_epoch == 0) tl.ground_mega_epoch = 1;
     tl.last_ground_draw_count = 0;
     g_tex_caps.ResetWithoutGL();
-    tl.dxt5_atlas.ResetWithoutGL();
-    tl.rt_atlas.ResetWithoutGL();
     DrainRetiredBuffers(true);
 
     tl.active_tex_synced = false;
@@ -4991,7 +4550,7 @@ void OnContextReset() {
 }
 
 const char* GetCurrentModeName() {
-    return ModeName(static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed)));
+    return g_batch_enabled.load(std::memory_order_relaxed) ? "v3" : "off";
 }
 
 GLuint GetTrackedBoundVbo() {
@@ -5018,6 +4577,9 @@ GLsizei GetLastGroundDrawCount() {
 }
 
 bool TryFastGroundGpuDraw(GLuint gl_prog, GLuint gl_vbo, GLint first, GLsizei count) {
+    if (!g_batch_enabled.load(std::memory_order_relaxed)) {
+        return false;
+    }
     if (!tl.batch_active || !tl.batch_is_ground || !tl.batch_ps ||
         tl.batch_ps->orig_prog != gl_prog || gl_vbo == 0 || count <= 0 || first < 0 ||
         tl.bound_vao != 0 || tl.deferred_state_mask != 0) {
@@ -5097,8 +4659,7 @@ bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor,
     if (count <= 0 || first < 0 || !mw_rowmajor || gl_prog == 0 || gl_vbo == 0) return false;
     if (tl.bound_vao != 0) return false;
 
-    const BatchMode bmode = tl.active_atlas_mode;
-    if (bmode == BatchMode::Off || bmode == BatchMode::Dxt5Atlas || bmode == BatchMode::RtAtlas) {
+    if (!g_batch_enabled.load(std::memory_order_relaxed)) {
         return false;
     }
 
@@ -5417,73 +4978,19 @@ void OnEndOfFrame() {
         const auto cfg_now = std::chrono::steady_clock::now();
         if (std::chrono::duration<double>(cfg_now - s_last_cfg_poll).count() >= 1.0) {
             s_last_cfg_poll = cfg_now;
-            RefreshModeFromEnvOrFile();
+            RefreshEnabledFromEnvOrFile();
             RefreshProfileFromFile();
         }
     }
     const bool prof_on = g_profile_cpu.load(std::memory_order_relaxed);
     tl.profile_this_frame = prof_on && ((tl.stats.frames & kProfileSampleMask) == 0ULL);
 
-    const BatchMode cur_mode = static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed));
-    if (cur_mode != tl.active_atlas_mode) {
-        LogMsg("[DSTBatch] Hot switch: %s -> %s", ModeName(tl.active_atlas_mode), ModeName(cur_mode));
-        if (tl.active_atlas_mode == BatchMode::Dxt5Atlas) {
-            tl.dxt5_atlas.DestroyGL(tl.batch_unit_tex, g_tex_caps.dedicated_slots,
-                                    tl.active_tex_unit, g_tex_caps.dummy_array_tex);
-        } else if (tl.active_atlas_mode == BatchMode::RtAtlas) {
-            tl.rt_atlas.DestroyGL(tl.batch_unit_tex, g_tex_caps.dedicated_slots);
-        }
-        tl.active_atlas_mode = cur_mode;
-    }
-
-    if (cur_mode == BatchMode::Dxt5Atlas) {
-        tl.dxt5_atlas.EndOfFrameMaintain(tl.stats.frames, g_tex_tracking, tl.active_tex_unit, tl.bound_tex_2d);
-    } else if (cur_mode == BatchMode::RtAtlas) {
-        RestoreGameVAOIfNeeded();
-        ApplyDeferredStatesToGL();
-        SyncProgramToGL();
-        v4::RtSavedGLState saved_gl;
-        saved_gl.fbo_known = tl.fbo_known;
-        saved_gl.bound_fbo = tl.bound_fbo;
-        saved_gl.vp_known = tl.vp_known;
-        std::memcpy(saved_gl.viewport, tl.viewport, sizeof(saved_gl.viewport));
-        saved_gl.sc_known = tl.sc_known;
-        std::memcpy(saved_gl.scissor, tl.scissor, sizeof(saved_gl.scissor));
-        saved_gl.has_color_mask = tl.gl_state.has_color_mask;
-        saved_gl.cm[0] = tl.gl_state.cm_r;
-        saved_gl.cm[1] = tl.gl_state.cm_g;
-        saved_gl.cm[2] = tl.gl_state.cm_b;
-        saved_gl.cm[3] = tl.gl_state.cm_a;
-        saved_gl.has_depth_mask = tl.gl_state.has_depth_mask;
-        saved_gl.depth_mask = tl.gl_state.depth_mask;
-        saved_gl.blend = tl.gl_state.caps[0];
-        saved_gl.depth_test = tl.gl_state.caps[1];
-        saved_gl.cull_face = tl.gl_state.caps[2];
-        saved_gl.scissor_test = tl.gl_state.caps[3];
-        saved_gl.stencil_test = tl.gl_state.caps[4];
-
-        auto restore_vao0 = [&]() {
-            for (GLuint idx = 0; idx < 2; ++idx) {
-                const AttribDesc& a = tl.vao0.attribs[idx];
-                if (a.enabled) {
-                    real_glEnableVertexAttribArray(idx);
-                    real_glBindBuffer(GL_ARRAY_BUFFER, a.vbo);
-                    real_glVertexAttribPointer(idx, a.size, a.type, a.normalized, a.stride, a.ptr);
-                } else {
-                    real_glDisableVertexAttribArray(idx);
-                }
-            }
-            real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.vao0.elem_buffer);
-            tl.gl_array_buffer = tl.bound_vbo;
-            tl.gl_vbo_known = true;
-        };
-        tl.rt_atlas.TickEndOfFrame(
-            tl.stats.frames, g_tex_tracking,
-            tl.batch_unit_tex, g_tex_caps.dedicated_slots,
-            tl.active_tex_unit, tl.bound_tex_2d,
-            tl.bound_vao, tl.bound_vbo, tl.bound_ibo, tl.gl_program,
-            saved_gl,
-            restore_vao0);
+    const bool cur_enabled = g_batch_enabled.load(std::memory_order_relaxed);
+    if (cur_enabled != tl.last_logged_enabled) {
+        LogMsg("[DSTBatch] V3 batching toggled: %s -> %s",
+               tl.last_logged_enabled ? "on" : "off",
+               cur_enabled ? "on" : "off");
+        tl.last_logged_enabled = cur_enabled;
     }
 
     if (tl.stats.frames % 60 == 0) {
@@ -5495,14 +5002,11 @@ void OnEndOfFrame() {
                 tl.stats.profile_sampled_frames = 0;
                 tl.stats.total_gl_draws = 0;
                 tl.stats.anim_draws_in = 0;
-                tl.stats.pig_draws_in = 0;
                 tl.stats.batched_draws_in = 0;
                 tl.stats.pig_batches_out = 0;
                 tl.stats.pig_verts_out = 0;
                 tl.stats.total_batch_tex_slots = 0;
                 tl.stats.total_batch_mat_slots = 0;
-                tl.stats.atlas_hits = 0;
-                tl.stats.atlas_misses = 0;
                 tl.stats.suppressed_gl_calls = 0;
                 tl.stats.batch_cpu_ns = 0;
                 tl.stats.flush_cpu_ns = 0;
@@ -5548,34 +5052,12 @@ void OnEndOfFrame() {
         const uint64_t total_cpu_ns = tl.stats.flush_cpu_ns + tl.stats.batch_cpu_ns;
         const auto* fr = tl.stats.flush_reasons;
 
-        char atlas_buf[160] = {};
-        const uint64_t atlas_total = tl.stats.atlas_hits + tl.stats.atlas_misses;
-        const double hit_pct = (atlas_total > 0)
-                                   ? (100.0 * static_cast<double>(tl.stats.atlas_hits) / static_cast<double>(atlas_total))
-                                   : 0.0;
-        if (cur_mode == BatchMode::Dxt5Atlas) {
-            std::snprintf(atlas_buf, sizeof(atlas_buf),
-                          " | dxt5(res=%zu,hit=%.1f%%,up=%llu,ev=%llu)",
-                          tl.dxt5_atlas.residents.size(), hit_pct,
-                          static_cast<unsigned long long>(tl.dxt5_atlas.total_uploads),
-                          static_cast<unsigned long long>(tl.dxt5_atlas.total_evictions));
-        } else if (cur_mode == BatchMode::RtAtlas) {
-            std::snprintf(atlas_buf, sizeof(atlas_buf),
-                          " | rt(res=%zu,%d/%dt,hit=%.1f%%,blits=%llu,ev=%llu)",
-                          tl.rt_atlas.residents.size(),
-                          tl.rt_atlas.TilesUsedEquiv(),
-                          tl.rt_atlas.TotalTilesEquiv(),
-                          hit_pct,
-                          static_cast<unsigned long long>(tl.rt_atlas.total_blits),
-                          static_cast<unsigned long long>(tl.rt_atlas.total_evicts));
-        }
-
         LogMsg("[DSTBatch] mode=%s | FPS=%.1f | total_draws/f=%.1f | anim_in/f=%.1f "
-               "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f (gpu_b=%.0f,gnd_b=%.0f,lin_b=%.0f) | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f%s | "
+               "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f (gpu_b=%.0f,gnd_b=%.0f,lin_b=%.0f) | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f | "
                "suppressed_gl/f=%.1f | batch_cpu_ms/f=%.3f | flush_ms/f=%.3f | avg_verts=%.1f | "
                "paths(gpu=%.0f,eng=%.0f,gnd=%.0f,q=%.0f,lin=%.0f,idx=%.0f,unb_da=%.0f,unb_de=%.0f) | buf(data=%.0f,del=%.0f) | "
                "flushes(prog=%.0f,tex=%.0f,pv=%.0f,col=%.0f,par=%.0f,cap=%.0f,st=%.0f,oth=%.0f,eof=%.0f)",
-               ModeName(cur_mode),
+               cur_enabled ? "v3" : "off",
                fps,
                tl.stats.total_gl_draws / f,
                tl.stats.anim_draws_in / f,
@@ -5591,7 +5073,6 @@ void OnEndOfFrame() {
                saved / f,
                avg_tex,
                avg_mat,
-               atlas_buf,
                tl.stats.suppressed_gl_calls / f,
                (total_cpu_ns / 1000000.0) / pf,
                (tl.stats.flush_cpu_ns / 1000000.0) / pf,
@@ -5613,14 +5094,11 @@ void OnEndOfFrame() {
         tl.stats.profile_sampled_frames = 0;
         tl.stats.total_gl_draws = 0;
         tl.stats.anim_draws_in = 0;
-        tl.stats.pig_draws_in = 0;
         tl.stats.batched_draws_in = 0;
         tl.stats.pig_batches_out = 0;
         tl.stats.pig_verts_out = 0;
         tl.stats.total_batch_tex_slots = 0;
         tl.stats.total_batch_mat_slots = 0;
-        tl.stats.atlas_hits = 0;
-        tl.stats.atlas_misses = 0;
         tl.stats.suppressed_gl_calls = 0;
         tl.stats.batch_cpu_ns = 0;
         tl.stats.flush_cpu_ns = 0;
@@ -5686,10 +5164,6 @@ void DST_GL_APIENTRY Hook_glDeleteTextures(GLsizei n, const GLuint* textures) {
     if (textures && n > 0) {
         for (GLsizei i = 0; i < n; ++i) {
             const GLuint t = textures[i];
-            MarkPigmanTex(t, false);
-            tl.dxt5_atlas.InvalidateTexture(t);
-            tl.rt_atlas.InvalidateTexture(t);
-            g_tex_tracking.OnDeleteTexture(t);
             for (int u = 0; u < kMaxTrackedTexUnits; ++u) {
                 if (tl.bound_tex_2d[u] == t) {
                     tl.bound_tex_2d[u] = 0;
@@ -5709,32 +5183,12 @@ void DST_GL_APIENTRY Hook_glDeleteTextures(GLsizei n, const GLuint* textures) {
 void DST_GL_APIENTRY Hook_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
-    if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < kMaxTrackedTexUnits) {
-        const GLuint tex = tl.bound_tex_2d[tl.active_tex_unit];
-        if (tex != 0) {
-            tl.dxt5_atlas.InvalidateTexture(tex);
-            tl.rt_atlas.InvalidateTexture(tex);
-            g_tex_tracking.OnTexImage2D(tex, level, width, height, pixels != nullptr);
-        }
-    }
     real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 }
 
 void DST_GL_APIENTRY Hook_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid* data) {
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
-    if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < kMaxTrackedTexUnits) {
-        const GLuint tex = tl.bound_tex_2d[tl.active_tex_unit];
-        CheckAndTagPigmanMip(tex, width, height, imageSize, data);
-        if (tex != 0) {
-            const bool was_dxt5_res = (tl.dxt5_atlas.FindResident(tex) != nullptr);
-            if (level == 0 || was_dxt5_res) {
-                tl.dxt5_atlas.InvalidateTexture(tex);
-            }
-            tl.rt_atlas.InvalidateTexture(tex);
-            g_tex_tracking.OnCompressedTexImage2D(tex, level, internalformat, width, height, imageSize, data, was_dxt5_res);
-        }
-    }
     if (real_glCompressedTexImage2D) {
         real_glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
     }
@@ -5743,21 +5197,6 @@ void DST_GL_APIENTRY Hook_glCompressedTexImage2D(GLenum target, GLint level, GLe
 void DST_GL_APIENTRY Hook_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid* data) {
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
-    if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < kMaxTrackedTexUnits) {
-        const GLuint tex = tl.bound_tex_2d[tl.active_tex_unit];
-        if (xoffset == 0 && yoffset == 0) {
-            CheckAndTagPigmanMip(tex, width, height, imageSize, data);
-        }
-        if (tex != 0 && !tl.dxt5_atlas.IsAtlasTex(tex)) {
-            const bool was_dxt5_res = (tl.dxt5_atlas.FindResident(tex) != nullptr);
-            g_tex_tracking.OnCompressedTexSubImage2D(
-                tex, level, xoffset, yoffset, width, height, format, imageSize, data, was_dxt5_res);
-            if (level == 0 || was_dxt5_res || xoffset != 0 || yoffset != 0) {
-                tl.dxt5_atlas.InvalidateTexture(tex);
-            }
-            tl.rt_atlas.InvalidateTexture(tex);
-        }
-    }
     if (real_glCompressedTexSubImage2D) {
         real_glCompressedTexSubImage2D(target, level, xoffset, yoffset, width, height, format, imageSize, data);
     }
@@ -5766,14 +5205,6 @@ void DST_GL_APIENTRY Hook_glCompressedTexSubImage2D(GLenum target, GLint level, 
 void DST_GL_APIENTRY Hook_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
-    if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < kMaxTrackedTexUnits) {
-        const GLuint tex = tl.bound_tex_2d[tl.active_tex_unit];
-        if (tex != 0) {
-            tl.dxt5_atlas.InvalidateTexture(tex);
-            tl.rt_atlas.InvalidateTexture(tex);
-            g_tex_tracking.OnTexSubImage2D(tex, level, width, height);
-        }
-    }
     real_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
 }
 
@@ -5904,17 +5335,14 @@ void DST_GL_APIENTRY Hook_glLinkProgram(GLuint program) {
             ps->is_triple_atlas = HasDefine(it_fs->second.source, "TRIPLE_ATLAS");
             ps->multi_tex_slots = 0;
             ps->multi_mat_slots = 0;
-            ps->uses_es3_array_sampler = false;
             ps->batch_prog = CompileBatchProgram(k, it_vs->second.source, it_fs->second.source,
                                                  tl.active_tex_unit,
                                                  &ps->multi_tex_slots, &ps->multi_mat_slots,
-                                                 &ps->uses_es3_array_sampler,
                                                  &ps->gpu_prog.prog);
             MapProgramUniforms(ps);
-            LogMsg("[DSTBatch] Recognized program %u as %s (batch_prog=%u, gpu_prog=%u, POS2D_UV=%d, multi_tex=%d, multi_mat=%d, triple=%d, es3_arr=%d)",
+            LogMsg("[DSTBatch] Recognized program %u as %s (batch_prog=%u, gpu_prog=%u, POS2D_UV=%d, multi_tex=%d, multi_mat=%d, triple=%d)",
                    program, ShaderKindName(k), ps->batch_prog, ps->gpu_prog.prog, ps->orig_pos2d_uv_loc,
-                   ps->multi_tex_slots, ps->multi_mat_slots, ps->is_triple_atlas ? 1 : 0,
-                   ps->uses_es3_array_sampler ? 1 : 0);
+                   ps->multi_tex_slots, ps->multi_mat_slots, ps->is_triple_atlas ? 1 : 0);
         }
         if (tl.bound_program == program) {
             tl.bound_ps = ps;
@@ -6751,11 +6179,6 @@ void DST_GL_APIENTRY Hook_glBindFramebuffer(GLenum target, GLuint framebuffer) {
 void DST_GL_APIENTRY Hook_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
-    if (textarget == GL_TEXTURE_2D && texture != 0) {
-        tl.dxt5_atlas.InvalidateTexture(texture);
-        tl.rt_atlas.InvalidateTexture(texture);
-        g_tex_tracking.OnFramebufferTexture2D(texture);
-    }
     if (real_glFramebufferTexture2D) {
         real_glFramebufferTexture2D(target, attachment, textarget, texture, level);
     }

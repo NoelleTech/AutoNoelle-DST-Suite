@@ -1,9 +1,6 @@
 #include "registry.h"
-#include "engine_opt/engine_opt_patch.h"
+#include "engine_opt_patch.h"
 #include "../platform/host.h"
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-#include "fps_unlock/fps_unlock_patch.h"
-#endif
 #if !defined(DST_DISABLE_ANIM_INTERP) && !defined(DST_BATCH_ONLY)
 #include "../platform/sidecar_loader.h"
 #endif
@@ -43,16 +40,9 @@ void SyncNativeStatus(bool force) {
     const bool anim_failed = false;
     const char* anim_reason = "disabled";
 #endif
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-    const dst::fps::FpsUnlockStatus fps = dst::fps::GetStatus();
-    const int fps_limit = fps.limit;
-    const bool fps_active = fps.active;
-    const char* fps_reason = fps.reason;
-#else
-    const int fps_limit = 60;
+    const int fps_limit = 0;
     const bool fps_active = false;
     const char* fps_reason = "disabled";
-#endif
     const std::string mode_str = batch_mode ? batch_mode : "";
     const std::string reason_str = anim_reason ? anim_reason : "";
     const std::string fps_reason_str = fps_reason ? fps_reason : "";
@@ -95,9 +85,6 @@ void OnInit() {
 #if !defined(DST_DISABLE_ANIM_INTERP) && !defined(DST_BATCH_ONLY)
     dst::sidecar::Init();
 #endif
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-    dst::fps::Init();
-#endif
     SyncNativeStatus(true);
 }
 
@@ -105,9 +92,6 @@ void OnEndOfFrame() {
     dst::batch::OnEndOfFrame();
 #if !defined(DST_DISABLE_ANIM_INTERP) && !defined(DST_BATCH_ONLY)
     dst::sidecar::OnEndOfFrame();
-#endif
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-    dst::fps::OnEndOfFrame();
 #endif
     const uint64_t frame = ++g_status_frame;
     if (frame % 30u == 0u) {

@@ -2,10 +2,7 @@
 
 #include "../gl_api.h"
 #include "../host.h"
-#include "../../patch/registry.h"
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-#include "../../patch/fps_unlock/fps_unlock_patch.h"
-#endif
+#include "../../batch/registry.h"
 #include "pe_iat_util.h"
 
 #include <atomic>
@@ -124,7 +121,6 @@ using EGLProc = void (APIENTRY*)(void);
 
 using PFN_eglInitialize = EGLBoolean (APIENTRY*)(EGLDisplay, EGLint*, EGLint*);
 using PFN_eglSwapBuffers = EGLBoolean (APIENTRY*)(EGLDisplay, EGLSurface);
-using PFN_eglSwapInterval = EGLBoolean (APIENTRY*)(EGLDisplay, EGLint);
 using PFN_eglMakeCurrent = EGLBoolean (APIENTRY*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
 using PFN_eglDestroyContext = EGLBoolean (APIENTRY*)(EGLDisplay, EGLContext);
 using PFN_eglGetProcAddress = EGLProc (APIENTRY*)(const char*);
@@ -163,15 +159,11 @@ std::mutex g_attach_mutex;
 HMODULE g_bound_gles_mod = nullptr;
 
 PFN_eglSwapBuffers real_eglSwapBuffers = nullptr;
-PFN_eglSwapInterval real_eglSwapInterval = nullptr;
 PFN_eglMakeCurrent real_eglMakeCurrent = nullptr;
 PFN_eglDestroyContext real_eglDestroyContext = nullptr;
 PFN_eglGetProcAddress real_eglGetProcAddress = nullptr;
 
 std::atomic<EGLContext> g_active_ctx{nullptr};
-std::atomic<int> g_game_requested_interval{1};
-thread_local EGLDisplay tl_last_interval_dpy = nullptr;
-thread_local int tl_last_applied_interval = -1;
 
 // Fallback sideload watcher (only armed if ds_libEGL.dll was not yet loaded at startup).
 PVOID g_dll_notif_cookie = nullptr;
@@ -302,9 +294,6 @@ void ResolveGlesFunctionsLocked(HMODULE mod) {
 }
 
 EGLBoolean APIENTRY Hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface);
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-EGLBoolean APIENTRY Hook_eglSwapInterval(EGLDisplay dpy, EGLint interval);
-#endif
 EGLBoolean APIENTRY Hook_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx);
 EGLBoolean APIENTRY Hook_eglDestroyContext(EGLDisplay dpy, EGLContext ctx);
 EGLProc APIENTRY Hook_eglGetProcAddress(const char* procname);
@@ -312,9 +301,6 @@ EGLProc APIENTRY Hook_eglGetProcAddress(const char* procname);
 void* LookupHookedEglProc(const char* procname) {
     if (!procname) return nullptr;
     if (std::strcmp(procname, "eglSwapBuffers") == 0) return reinterpret_cast<void*>(&Hook_eglSwapBuffers);
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-    if (std::strcmp(procname, "eglSwapInterval") == 0) return reinterpret_cast<void*>(&Hook_eglSwapInterval);
-#endif
     if (std::strcmp(procname, "eglMakeCurrent") == 0) return reinterpret_cast<void*>(&Hook_eglMakeCurrent);
     if (std::strcmp(procname, "eglDestroyContext") == 0) return reinterpret_cast<void*>(&Hook_eglDestroyContext);
     if (std::strcmp(procname, "eglGetProcAddress") == 0) return reinterpret_cast<void*>(&Hook_eglGetProcAddress);
@@ -324,35 +310,8 @@ void* LookupHookedEglProc(const char* procname) {
 EGLBoolean APIENTRY Hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     dst::host::EnsureInit();
     dst::patches::OnEndOfFrame();
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-    if (real_eglSwapInterval) {
-        const int desired = dst::fps::GetDesiredSwapInterval();
-        const int effective = (desired >= 0) ? desired : g_game_requested_interval.load(std::memory_order_relaxed);
-        if (dpy != tl_last_interval_dpy || effective != tl_last_applied_interval) {
-            if (real_eglSwapInterval(dpy, effective)) {
-                tl_last_interval_dpy = dpy;
-                tl_last_applied_interval = effective;
-            }
-        }
-    }
-#endif
     return real_eglSwapBuffers ? real_eglSwapBuffers(dpy, surface) : 0;
 }
-
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-EGLBoolean APIENTRY Hook_eglSwapInterval(EGLDisplay dpy, EGLint interval) {
-    g_game_requested_interval.store(interval, std::memory_order_relaxed);
-    const int desired = dst::fps::GetDesiredSwapInterval();
-    const int effective = (desired >= 0) ? desired : interval;
-    if (!real_eglSwapInterval) return 0;
-    EGLBoolean ok = real_eglSwapInterval(dpy, effective);
-    if (ok) {
-        tl_last_interval_dpy = dpy;
-        tl_last_applied_interval = effective;
-    }
-    return ok;
-}
-#endif
 
 EGLBoolean APIENTRY Hook_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
     const EGLContext prev_ctx = g_active_ctx.load(std::memory_order_acquire);
@@ -361,8 +320,6 @@ EGLBoolean APIENTRY Hook_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurf
     }
     EGLBoolean ok = real_eglMakeCurrent ? real_eglMakeCurrent(dpy, draw, read, ctx) : 0;
     if (ok) {
-        tl_last_interval_dpy = nullptr;
-        tl_last_applied_interval = -1;
         if (ctx != nullptr) {
             g_active_ctx.store(ctx, std::memory_order_release);
             dst::host::EnsureInit();
@@ -427,7 +384,6 @@ bool AttachToActiveAngleBackend(const char* stage) {
     ResolveGlesFunctionsLocked(active_gles);
 
     PFN_eglSwapBuffers next_swap = nullptr;
-    PFN_eglSwapInterval next_interval = nullptr;
     PFN_eglMakeCurrent next_mc = nullptr;
     PFN_eglDestroyContext next_destroy = nullptr;
     PFN_eglGetProcAddress next_gpa = nullptr;
@@ -439,11 +395,6 @@ bool AttachToActiveAngleBackend(const char* stage) {
         if (std::strcmp(name, "eglSwapBuffers") == 0) {
             if (usable_cur) next_swap = reinterpret_cast<PFN_eglSwapBuffers>(cur);
             if (dst::win32::WriteIatSlot(slot, reinterpret_cast<void*>(&Hook_eglSwapBuffers))) ++egl_hooked;
-#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
-        } else if (std::strcmp(name, "eglSwapInterval") == 0) {
-            if (usable_cur) next_interval = reinterpret_cast<PFN_eglSwapInterval>(cur);
-            if (dst::win32::WriteIatSlot(slot, reinterpret_cast<void*>(&Hook_eglSwapInterval))) ++egl_hooked;
-#endif
         } else if (std::strcmp(name, "eglMakeCurrent") == 0) {
             if (usable_cur) next_mc = reinterpret_cast<PFN_eglMakeCurrent>(cur);
             if (dst::win32::WriteIatSlot(slot, reinterpret_cast<void*>(&Hook_eglMakeCurrent))) ++egl_hooked;
@@ -463,13 +414,11 @@ bool AttachToActiveAngleBackend(const char* stage) {
         }
     };
     fallback_egl(next_swap, "eglSwapBuffers");
-    fallback_egl(next_interval, "eglSwapInterval");
     fallback_egl(next_mc, "eglMakeCurrent");
     fallback_egl(next_destroy, "eglDestroyContext");
     fallback_egl(next_gpa, "eglGetProcAddress");
 
     if (next_swap) real_eglSwapBuffers = next_swap;
-    if (next_interval) real_eglSwapInterval = next_interval;
     if (next_mc) real_eglMakeCurrent = next_mc;
     if (next_destroy) real_eglDestroyContext = next_destroy;
     if (next_gpa) real_eglGetProcAddress = next_gpa;

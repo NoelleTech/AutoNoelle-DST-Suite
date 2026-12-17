@@ -1,10 +1,9 @@
 #ifdef _WIN32
 
-#include "../gl_api.h"
-#include "../host.h"
-#include "../../patch/registry.h"
-#include "../../patch/fps_unlock/fps_unlock_patch.h"
-#include "pe_iat_util.h"
+#include "../../gl_api.h"
+#include "../../host.h"
+#include "../../../batch/registry.h"
+#include "../pe_iat_util.h"
 
 #include <atomic>
 #include <cstring>
@@ -334,7 +333,7 @@ void* APIENTRY dst_angle_lookup_proc(const char* name) {
 
 int APIENTRY dst_angle_get_desired_swap_interval() {
     DST_X86_STDCALL_ALIAS(dst_angle_get_desired_swap_interval);
-    return dst::fps::GetDesiredSwapInterval();
+    return -1;
 }
 
 void APIENTRY dst_angle_switch_backend(HMODULE backend_gles, int egl_rebound_count) {

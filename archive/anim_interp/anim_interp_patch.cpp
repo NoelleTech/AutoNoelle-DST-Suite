@@ -1,7 +1,7 @@
 #include "anim_interp_math.h"
 #include "anim_interp_win64_resolver.h"
-#include "../../platform/binary_hook.h"
-#include "../../platform/plugin_api.h"
+#include "../../src/platform/binary_hook.h"
+#include "../../src/platform/plugin_api.h"
 
 #include <atomic>
 #include <cctype>

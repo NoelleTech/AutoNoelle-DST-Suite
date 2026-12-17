@@ -117,11 +117,15 @@ inline bool ParseBatchModeToken(const std::string& raw, std::string& out_mode) {
         ++tok_end;
     }
     const std::string tok = s.substr(0, tok_end);
-    if (tok == "off" || tok == "telemetry" || tok == "pigman" || tok == "all") {
+    if (tok == "off" || tok == "0" || tok == "false" || tok == "no") {
+        out_mode = "off";
+        return true;
+    }
+    if (tok == "telemetry" || tok == "pigman" || tok == "all") {
         out_mode = tok;
         return true;
     }
-    if (tok == "v3" || tok == "multi_tex") {
+    if (tok == "v3" || tok == "multi_tex" || tok == "on" || tok == "1" || tok == "true" || tok == "yes") {
         out_mode = "all";
         return true;
     }

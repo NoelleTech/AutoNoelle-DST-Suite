@@ -1,8 +1,8 @@
 #ifdef _WIN32
 
-#include "../gl_api.h"
-#include "../host.h"
-#include "../../patch/registry.h"
+#include "../../gl_api.h"
+#include "../../host.h"
+#include "../../../batch/registry.h"
 
 #include <atomic>
 #include <cwchar>

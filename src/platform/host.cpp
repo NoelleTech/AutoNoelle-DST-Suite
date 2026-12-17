@@ -1,6 +1,6 @@
 #include "host.h"
 #include "config_parse.h"
-#include "../patch/registry.h"
+#include "../batch/registry.h"
 
 #include <algorithm>
 #include <cstdarg>

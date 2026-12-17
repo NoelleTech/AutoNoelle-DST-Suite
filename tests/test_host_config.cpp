@@ -1,4 +1,4 @@
-#include "config_parse.h"
+#include "../src/platform/config_parse.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -33,8 +33,13 @@ void TestToggleAndBatchTokens() {
 
     std::string mode;
     Check(dst::config::ParseBatchModeToken("off", mode) && mode == "off", "ParseBatchModeToken off");
+    Check(dst::config::ParseBatchModeToken("0", mode) && mode == "off", "ParseBatchModeToken 0 alias");
+    Check(dst::config::ParseBatchModeToken("false", mode) && mode == "off", "ParseBatchModeToken false alias");
     Check(dst::config::ParseBatchModeToken("  ALL \n", mode) && mode == "all", "ParseBatchModeToken ALL");
     Check(dst::config::ParseBatchModeToken("v3", mode) && mode == "all", "ParseBatchModeToken v3 alias");
+    Check(dst::config::ParseBatchModeToken("on", mode) && mode == "all", "ParseBatchModeToken on alias");
+    Check(dst::config::ParseBatchModeToken("1", mode) && mode == "all", "ParseBatchModeToken 1 alias");
+    Check(dst::config::ParseBatchModeToken("true", mode) && mode == "all", "ParseBatchModeToken true alias");
     Check(dst::config::ParseBatchModeToken("dxt5_atlas", mode) && mode == "dxt5_atlas", "ParseBatchModeToken dxt5_atlas");
     Check(dst::config::ParseBatchModeToken("DXT5", mode) && mode == "dxt5_atlas", "ParseBatchModeToken DXT5 alias");
     Check(dst::config::ParseBatchModeToken("rt_atlas # dynamic rt", mode) && mode == "rt_atlas", "ParseBatchModeToken rt_atlas");

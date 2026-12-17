@@ -1,8 +1,8 @@
 #pragma once
 
 #include "dxt5_atlas_alloc.h"
-#include "../../platform/gl_api.h"
-#include "../../platform/host.h"
+#include "../../src/platform/gl_api.h"
+#include "../../src/platform/host.h"
 
 #include <algorithm>
 #include <array>

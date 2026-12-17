@@ -9,7 +9,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#include "dxt5_atlas_alloc.h"
+#include "../archive/batch_v4/dxt5_atlas_alloc.h"
 
 #ifdef _WIN32
 #define DST_POPEN _popen

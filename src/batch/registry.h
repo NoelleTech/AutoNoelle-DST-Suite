@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../platform/gl_api.h"
-#include "batch/batch_patch.h"
+#include "batch_patch.h"
 
 namespace dst::patches {
 

@@ -1,7 +1,7 @@
 #include "engine_opt_patch.h"
-#include "../batch/batch_patch.h"
-#include "../../platform/config_parse.h"
-#include "../../platform/host.h"
+#include "batch_patch.h"
+#include "../platform/config_parse.h"
+#include "../platform/host.h"
 
 #include <atomic>
 #include <cstdint>

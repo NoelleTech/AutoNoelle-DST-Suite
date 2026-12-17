@@ -1,66 +1,84 @@
 # AutoNoelle-DST-Suite
 
-非侵入式《饥荒联机版》(Don't Starve Together) 跨平台原生 OpenGL 2.1 动态渲染合批优化套件与 11 场景自动化渲染基准测试 Mod（支持 macOS `libdst_batch.dylib` 与 Windows `opengl32.dll` 代理）。
+非侵入式《饥荒联机版》(Don't Starve Together) 跨平台原生渲染动态合批优化套件与 11 场景自动化渲染基准测试 Mod，支持：
 
-不修改游戏本体二进制、`shaders.zip` 或贴图资源，在图形 API 层将 `anim`、`anim_skinned`、`anim_bloom`、`anim_bloom_skinned` 着色器下连续兼容状态的动画部件动态合并提交，大幅削减 Draw Call 与 GL 状态切换开销。
+- **Windows LuaJIT2 原生插件（推荐）**：`plugin_dst_batch.dll`（通过 DontStarveLuaJit2 Plugin SDK v1 挂载，自动适配 Vulkan / D3D11 / D3D9 ANGLE 后端，纯合批模式）
+- **Windows Steam ANGLE 代理**：`libGLESv2.dll` + `libEGL.dll`（支持标准 ANGLE 与旁路加载切换）
+- **Windows OpenGL 代理**：`opengl32.dll`
+- **macOS OpenGL 2.1 注入**：`libdst_batch.dylib`
+
+不修改游戏本体二进制、`shaders.zip` 或贴图资源，在图形 API 层将 `anim`、`anim_skinned`、`anim_bloom`、`anim_bloom_skinned` 着色器下连续兼容状态的动画部件动态合并提交，并支持在游戏内「设置 → 画面」中热切换 **V3 动态多纹理 / V4 6×8K DXT5 数组图集 / V4 GPU RT 四叉树图集 / 关闭**。
 
 ## 项目结构
 
 ```text
-dst_native_batch/
-├── CMakeLists.txt                   # 跨平台构建（macOS dylib / Windows opengl32.dll + ctest）
-├── Makefile                         # macOS 快捷构建 -> build/
+AutoNoelle-DST-Suite/
+├── CMakeLists.txt                       # 跨平台构建（Windows 5 产物 / macOS 2 产物 + ctest）
+├── Makefile                             # macOS 快捷构建 -> build/
 ├── README.md
-├── platform/                        # 平台抽象底座（所有补丁共享）
-│   ├── gl_api.h                     # 跨平台 GL 类型/常量、DST_GL_APIENTRY、real_gl* 声明
-│   ├── host.h / host.cpp            # 跨平台日志、Klei 用户目录、懒加载与生命周期初始化
-│   ├── plugin_api.h                 # 主库 <-> 可选旁路插件 DLL/dylib 的 C ABI 接口
-│   ├── sidecar_loader.h / .cpp      # 同目录可选插件按需加载器（缺失或关闭时安全降级）
-│   ├── binary_hook.h                # 跨平台主镜像段扫描与虚表槽位原子 Hook 接口
+├── .github/workflows/build.yml          # Windows (x64/x86) + macOS CI 构建与导出校验
+├── platform/                            # 平台抽象底座（所有补丁共享）
+│   ├── gl_api.h                         # 跨平台 GL/GLES 类型、常量与 real_gl* 函数指针表
+│   ├── config_parse.h                   # 统一配置解析（环境变量 / JSON 设置 / 文本覆盖）
+│   ├── host.h / host.cpp                # 跨平台日志、Klei 用户目录、状态心跳与生命周期初始化
+│   ├── plugin_api.h                     # 主库 <-> 可选旁路插件（anim_interp）C ABI 接口
+│   ├── sidecar_loader.h / .cpp          # 同目录可选旁路插件按需加载器（缺失或关闭时安全降级）
+│   ├── binary_hook.h                    # 跨平台主镜像段扫描与虚表槽位原子 Hook 接口
+│   ├── test_host_config.cpp             # 配置解析与热切换优先级单元测试
 │   ├── macos/
-│   │   ├── binary_hook_macos.cpp    # Mach-O __TEXT/__DATA 特征码扫描与 __DATA 虚表 Hook
-│   │   ├── entry_macos.mm           # DYLD_INTERPOSE + dlsym + ObjC flushBuffer
-│   │   └── launch_dst.sh            # 携带 DYLD_INSERT_LIBRARIES 与 SteamAppId=322330 的启动脚本
+│   │   ├── binary_hook_macos.cpp        # Mach-O __TEXT/__DATA 特征码扫描与 __DATA 虚表 Hook
+│   │   ├── entry_macos.mm               # DYLD_INTERPOSE + dlsym + ObjC flushBuffer
+│   │   └── launch_dst.sh                # 携带 DYLD_INSERT_LIBRARIES 与 SteamAppId=322330 的启动脚本
 │   └── win32/
-│       ├── binary_hook_win32.cpp    # PE .text/.rdata 特征码扫描与 VirtualProtect 虚表 Hook
-│       ├── entry_win32.cpp          # 安全 DllMain + System32\opengl32.dll 代理 + wgl* Hook
-│       ├── opengl32_forwards.inc    # 其余标准 GL 1.1 函数转发清单
-│       └── opengl32.def             # Windows opengl32.dll 完整导出表
-├── patch/                           # 纯跨平台 C++17 功能补丁层
-│   ├── registry.h / registry.cpp    # 补丁生命周期分发与共享 Hook 查找表
-│   ├── anim_interp/                 # 可选独立产物：libdst_anim_interp.dylib / dst_anim_interp.dll
-│   │   ├── anim_interp_math.h       # float16 编解码、2D Polar/TRS 分解插值与亚帧时钟
-│   │   ├── anim_interp_patch.cpp    # 独立旁路插件入口（dst_plugin_init / dst_plugin_on_end_of_frame）
-│   │   └── test_anim_interp.cpp     # 骨骼插值与实包 anim.bin 单元测试
-│   └── batch/                       # GL 合批核心（纯 GL，不含二进制 Hook）
-│       ├── batch_patch.h / .cpp     # V3-polish 原生合批补丁核心（14 纹理槽 + 16 材质槽 + 延迟状态）
-│       └── test_batch_math.cpp      # 14 项单元测试
-└── mod/
-    └── render_bench_50x50/          # 11 场景自动化渲染基准测试 Mod（含 S4_EX 与 S9_megabase_interleaved）
-        ├── modinfo.lua
-        ├── modmain.lua
-        └── modworldgenmain.lua
+│       ├── entry_jit2_plugin.cpp        # DontStarveLuaJit2 Plugin SDK v1 原生插件（plugin_dst_batch.dll）
+│       ├── entry_angle_gles2.cpp        # Windows ANGLE libGLESv2.dll 代理入口
+│       ├── entry_angle_egl.cpp          # Windows ANGLE libEGL.dll 代理入口
+│       ├── angle_gles2_forwards.inc     # GLES2/ANGLE 非 Hook 函数实代码转发清单
+│       ├── angle_egl_forwards.inc       # EGL 1.4 非 Hook 函数实代码转发清单
+│       ├── libGLESv2.def / libEGL.def   # Windows ANGLE 完整序号导出表
+│       ├── entry_win32.cpp              # System32\opengl32.dll 代理 + wgl* Hook
+│       ├── opengl32_forwards.inc        # 其余标准 GL 1.1 函数转发清单
+│       ├── opengl32.def                 # Windows opengl32.dll 完整导出表（361 导出）
+│       ├── binary_hook_win32.cpp        # PE .text/.rdata 特征码扫描与 VirtualProtect 虚表 Hook
+│       └── pe_iat_util.h                # PE IAT 遍历与原子改写工具
+├── patch/                               # 纯跨平台 C++17 功能补丁层
+│   ├── registry.h / registry.cpp        # 补丁生命周期分发、状态心跳与共享 Hook 查找表
+│   ├── batch/                           # GL/GLES 合批核心（纯图形 API，不含二进制 Hook）
+│   │   ├── batch_patch.h / .cpp         # V3 多纹理 + V4 动态图集统一合批器（支持运行中热切换）
+│   │   ├── v4_atlases.h                 # V4 DXT5 数组/多页动态图集 & V4 16K 四叉树 GPU RT 动态图集
+│   │   ├── dxt5_atlas_alloc.h           # 2D 四叉树分配器、SSE2 RLE 块压缩/解压与 UV 重映射
+│   │   └── test_batch_math.cpp          # 17 项数学、分配器、压缩与拓扑单元测试
+│   ├── anim_interp/                     # 可选独立旁路插件：dst_anim_interp.dll / libdst_anim_interp.dylib
+│   │   ├── anim_interp_math.h           # float16 编解码、2D Polar/TRS 分解插值与亚帧时钟
+│   │   ├── anim_interp_win64_resolver.h # Win64 动画渲染路径定位解析器
+│   │   ├── anim_interp_patch.cpp        # 独立旁路插件入口（dst_plugin_init / dst_plugin_on_end_of_frame）
+│   │   └── test_anim_interp.cpp         # 骨骼插值与实包 anim.bin 单元测试
+│   └── fps_unlock/                      # 可选帧率上限与 VSync 挡位补丁（代理模式启用，jit2 插件默认关闭）
+│       └── fps_unlock_patch.h / .cpp
+└── mod/                                 # DST 客户端模组与插件包
+    ├── dst_render_batch/                # 独立客户端 Mod + LuaJIT2 原生插件包（放 DST/mods/dst_render_batch/）
+    ├── plugin_dst_batch/                # LuaJIT2 内置双入口插件包（放 DontStarveLuaJit2/plugins/plugin_dst_batch/）
+    ├── dst_native_settings/             # 独立客户端设置 Mod（供 opengl32/ANGLE/macOS 代理热切换合批模式）
+    └── render_bench_50x50/              # 11 场景自动化渲染基准测试 Mod（含 S4_EX 与 S9_megabase_interleaved）
 ```
 
-## V3-polish 核心架构（零额外显存）
+## 核心合批架构（3 模式运行中热切换）
 
-- **CPU 热路径优化（`TryBatchDraw`）**
-  - **按需计时**：默认关闭每帧 3~4 万次 `steady_clock::now()` 调用（可通过 `DST_BATCH_PROFILE=1` 按需开启自耗时统计）。
-  - **`batch_key_version` O(1) 比对**：在 `ProgramState` 上维护批次键版本号，仅在影响 `BatchKey` 的 uniform 变化时递增，热路径跳过约 280B 构造与 `memcmp`。
-  - **特化快路径 + 裸指针写入**：预分配 `verts`/`indices` 缓冲区，为非蒙皮 4 顶点 `GL_TRIANGLE_STRIP` Quad 与非索引线性绘制提供无查表快路径，索引路径特化 `GL_UNSIGNED_SHORT`。
-- **`FlushBatch` 驱动层优化**
-  - **专属 `batch_vao`**：按 `GL_VERSION` 优先使用 `APPLE_vertex_array_object`（macOS GL 2.1）或 Core VAO 绑定 28 字节交错顶点布局。
-  - **Per-Program Uniform 差量缓存**：缓存上次提交的 `BatchPV`、矩阵、extents 等全局 uniform，相同批间跳过重复上传。
-  - **精确尺寸 `GL_STREAM_DRAW`**：直接按当批实际大小提交，避免 Apple OpenGL-on-Metal 驱动下的大缓冲区 Copy-on-Write  stalls。
-- **跨贴图与跨材质深度合批**
-  - **14 纹理槽位**：保留 `GL_TEXTURE6..15` 为专用槽位，并借用空闲 `GL_TEXTURE0/1/2/5`（提交后自动还原）；将 `SAMPLER[3]`/`[4]` 重写为 `BATCH_LIGHTMAP_TEX` / `BATCH_OCEAN_TEX`，使总 sampler 保持在 16 以内。
-  - **16 组材质槽位（`PARAMS` + `COLOUR_XFORM`）**：在 `anim`/`anim_skinned` 伴生着色器中引入 `BATCH_PARAMS[16]`、`BATCH_COLOUR_XFORM[16]` 与顶点材质索引 `BATCH_UV_SM.w`，彻底消除色调/高亮差异引起的切批（`col=0, par=0`）。
-  - **延迟状态切批**：拆分逻辑态与真实 GL 状态，批内先改后改回的 `glUseProgram` / `glBlendFunc` / `glEnable` / `glDisable` / `glDepthMask` / `glColorMask` 不再打断合批，差异延迟到下次 Draw 或 GL 屏障前统一同步。
+所有合批模式共享统一热路径：`24B` 紧凑交错顶点、`batch_key_version` O(1) 状态比对、代际时间戳 O(1) 纹理槽去重与回滚、6-index `GL_TRIANGLES` 四边形拓扑识别、`16` 组材质槽（`BATCH_PARAMS` + `BATCH_COLOUR_XFORM`）以及延迟 GL 状态同步。
+
+- **`all` — V3 动态多纹理合批（零额外显存，默认推荐）**
+  - 按硬件 `GL_MAX_TEXTURE_IMAGE_UNITS` 动态扩展至 **14 ~ 26 个纹理采样槽**（GL 2.1 / ES 2.0 16 单元下使用 10 专用 + 4 借用 = 14 槽；ES 3.0 32 单元下使用多达 25~26 个零还原专用槽），并自动生成平衡二分采样树。
+- **`dxt5_atlas` — V4 6×8K DXT5 动态图集（~512 MB VRAM，V3 兜底）**
+  - ES 3.0+ 优先创建单 `GL_TEXTURE_2D_ARRAY`（所有页共享 1 个专用采样槽），否则回退多页 `GL_TEXTURE_2D`；配 2D 四叉树分配器、防抖动热度保护与无损 16B 块 SSE2 RLE CPU 镜像压缩。
+- **`rt_atlas` — V4 16K GPU FBO RT 动态图集（V3 兜底）**
+  - 64px 叶节点四叉树分配器 + 批处理 FBO Blit，基于缓存 GL 状态避免同步 `glGet*` 停顿。
+- **`off` — 旁路直通**
+  - 切换离开 V4 模式时自动释放旧图集显存，约 0.5 秒热生效，无需重启游戏。
 
 ## macOS 编译与运行
 
 ```bash
-# 编译 libdst_batch.dylib 与单元测试（产物输出到 build/）
+# 编译 libdst_batch.dylib、libdst_anim_interp.dylib 与单元测试（产物输出到 build/）
 make clean && make && make test
 
 # 或使用 CMake 构建
@@ -69,23 +87,15 @@ cmake -B build_cmake && cmake --build build_cmake && ctest --test-dir build_cmak
 # 默认启动（已内置导出 SteamAppId=322330 防止 Steam 重启丢失注入）
 ./platform/macos/launch_dst.sh all
 
-# 开启 TryBatchDraw 细粒度 CPU 耗时采样：
-DST_BATCH_PROFILE=1 ./platform/macos/launch_dst.sh all
-
-# 运行中热切换合批模式（off / telemetry / pigman / all）：
+# 运行中热切换合批模式（off / all / dxt5_atlas / rt_atlas）：
 printf "all\n" > ~/Documents/Klei/DoNotStarveTogether/dst_batch_mode.txt
-
-# 开关运行时骨骼动画补帧（默认按需加载同目录下的 libdst_anim_interp.dylib / dst_anim_interp.dll；
-# 若同目录无该文件则日志记录“开启补间失败”并保持纯 GL 合批稳定运行；设 off 则连旁路库也不加载）：
-DST_ANIM_INTERP=on ./platform/macos/launch_dst.sh all
-printf "off\n" > ~/Documents/Klei/DoNotStarveTogether/dst_anim_interp.txt
 ```
 
 运行日志输出到 `~/Documents/Klei/DoNotStarveTogether/dst_batch_stats.log`。
 
-## Windows 编译与部署（`opengl32.dll` 代理）
+## Windows 编译与部署
 
-### 1. 使用 MSVC（x64 开发者命令行，对应 Steam 默认的 `bin64\`）
+### 1. 使用 MSVC 构建（x64 对应 `bin64\`，Win32 对应 `bin\`）
 
 ```powershell
 cmake -B build_win64 -G "Visual Studio 17 2022" -A x64
@@ -93,25 +103,30 @@ cmake --build build_win64 --config Release
 ctest --test-dir build_win64 -C Release --output-on-failure
 ```
 
-### 2. 或使用 MinGW-w64（本机 / 交叉编译）
+构建将产出 5 个静态链接 CRT 的 DLL：
+- `plugin_dst_batch.dll`（LuaJIT2 原生插件，纯合批 `DST_BATCH_ONLY=1`）
+- `libGLESv2.dll` + `libEGL.dll`（Steam ANGLE 代理）
+- `opengl32.dll`（OpenGL 代理）
+- `dst_anim_interp.dll`（可选骨骼补帧旁路插件）
 
-```bash
-cmake -B build_win64 -G Ninja -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++ -DCMAKE_BUILD_TYPE=Release
-cmake --build build_win64
-```
+### 2. 部署方式（三选一）
 
-### 3. 部署运行
+1. **DontStarveLuaJit2 原生插件（推荐，Windows x64）**：
+   - **独立 Mod 方式**：将 `mod/dst_render_batch/` 复制到 `<DST>/mods/dst_render_batch/`，并将 `build_win64/Release/plugin_dst_batch.dll` 放入该目录，在游戏模组列表中启用即可。
+   - **内置插件方式**：将 `mod/plugin_dst_batch/` 与 `plugin_dst_batch.dll` 放入 `DontStarveLuaJit2/plugins/plugin_dst_batch/`。
+2. **Steam ANGLE 代理**：
+   - 将游戏目录 `bin64\` 下的原版 `libGLESv2.dll`、`libEGL.dll` 分别重命名为 `libGLESv2_orig.dll`、`libEGL_orig.dll`，再放入编译产物 `libGLESv2.dll`、`libEGL.dll`（及可选 `dst_anim_interp.dll`），配合 `mod/dst_native_settings/` 在游戏内热切换。
+3. **OpenGL 代理**：
+   - 将 `opengl32.dll`（及可选 `dst_anim_interp.dll`）放入 `bin64\`（32 位放入 `bin\`），配合 `mod/dst_native_settings/` 使用。
 
-- 将生成的 `opengl32.dll` 复制到游戏目录的 `bin64\`（与 `dontstarve_steam_x64.exe` 同级；若使用 32 位则编 x86 版放 `bin\`）。
-- 启动游戏即可自动加载（默认 `all` 全动画合批），支持通过环境变量 `DST_BATCH_MODE=all|off|telemetry|pigman` / `DST_BATCH_PROFILE=1` 或配置文件热切换：
-  `%USERPROFILE%\Documents\Klei\DoNotStarveTogether\dst_batch_mode.txt`
-- 日志路径：`%USERPROFILE%\Documents\Klei\DoNotStarveTogether\dst_batch_stats.log`。
+支持通过环境变量 `DST_BATCH_MODE=all|dxt5_atlas|rt_atlas|off` / `DST_BATCH_PROFILE=1` 或配置文件热切换：
+`%USERPROFILE%\Documents\Klei\DoNotStarveTogether\dst_batch_mode.txt`；日志路径：`dst_batch_stats.log`。
 
 ## 扩展新补丁
 
 1. 在 `patch/<new_patch>/` 下编写纯跨平台 C++17 逻辑（仅引入 `platform/gl_api.h` 和 `platform/host.h`，不直接包含 OS 头文件或裸调系统 GL 符号）。
 2. 在 `patch/registry.h` 与 `patch/registry.cpp` 的 `OnInit()`、`OnEndOfFrame()`、`OnContextReset()` 及对应的静态内联 `Hook_gl*` 中挂载分发。
-3. 将新源文件加入 `CMakeLists.txt` 的 `CORE_SOURCES` 与 `Makefile` 的 `SRCS`，macOS 与 Windows 双端即可共享同一底座自动生效。
+3. 将新源文件加入 `CMakeLists.txt` 与 `Makefile`，macOS 与 Windows 双端即可共享同一底座自动生效。
 
 ---
 

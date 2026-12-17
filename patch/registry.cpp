@@ -1,8 +1,11 @@
 #include "registry.h"
-#include "fps_unlock/fps_unlock_patch.h"
 #include "../platform/host.h"
+#if !defined(DST_BATCH_ONLY)
+#include "fps_unlock/fps_unlock_patch.h"
 #include "../platform/sidecar_loader.h"
+#endif
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -17,66 +20,90 @@ bool g_last_anim_requested = false;
 bool g_last_anim_loaded = false;
 bool g_last_anim_failed = false;
 std::string g_last_anim_reason;
-int g_last_fps_limit = -1;
+int g_last_fps_limit = -999;
 bool g_last_fps_active = false;
 std::string g_last_fps_reason;
 bool g_status_initialized = false;
+std::chrono::steady_clock::time_point g_last_status_write{};
 
 void SyncNativeStatus(bool force) {
     const char* batch_mode = dst::batch::GetCurrentModeName();
+#if !defined(DST_BATCH_ONLY)
     const dst::sidecar::AnimInterpStatus anim = dst::sidecar::GetAnimInterpStatus();
     const dst::fps::FpsUnlockStatus fps = dst::fps::GetStatus();
+    const bool anim_requested = anim.requested;
+    const bool anim_loaded = anim.loaded;
+    const bool anim_failed = anim.failed;
+    const char* anim_reason = anim.reason;
+    const int fps_limit = fps.limit;
+    const bool fps_active = fps.active;
+    const char* fps_reason = fps.reason;
+#else
+    const bool anim_requested = false;
+    const bool anim_loaded = false;
+    const bool anim_failed = false;
+    const char* anim_reason = "disabled";
+    const int fps_limit = 60;
+    const bool fps_active = false;
+    const char* fps_reason = "disabled";
+#endif
     const std::string mode_str = batch_mode ? batch_mode : "";
-    const std::string reason_str = anim.reason ? anim.reason : "";
-    const std::string fps_reason_str = fps.reason ? fps.reason : "";
+    const std::string reason_str = anim_reason ? anim_reason : "";
+    const std::string fps_reason_str = fps_reason ? fps_reason : "";
 
     const bool changed =
         !g_status_initialized ||
         mode_str != g_last_batch_mode ||
-        anim.requested != g_last_anim_requested ||
-        anim.loaded != g_last_anim_loaded ||
-        anim.failed != g_last_anim_failed ||
+        anim_requested != g_last_anim_requested ||
+        anim_loaded != g_last_anim_loaded ||
+        anim_failed != g_last_anim_failed ||
         reason_str != g_last_anim_reason ||
-        fps.limit != g_last_fps_limit ||
-        fps.active != g_last_fps_active ||
+        fps_limit != g_last_fps_limit ||
+        fps_active != g_last_fps_active ||
         fps_reason_str != g_last_fps_reason;
 
     if (!force && !changed) return;
 
     g_status_initialized = true;
     g_last_batch_mode = mode_str;
-    g_last_anim_requested = anim.requested;
-    g_last_anim_loaded = anim.loaded;
-    g_last_anim_failed = anim.failed;
+    g_last_anim_requested = anim_requested;
+    g_last_anim_loaded = anim_loaded;
+    g_last_anim_failed = anim_failed;
     g_last_anim_reason = reason_str;
-    g_last_fps_limit = fps.limit;
-    g_last_fps_active = fps.active;
+    g_last_fps_limit = fps_limit;
+    g_last_fps_active = fps_active;
     g_last_fps_reason = fps_reason_str;
+    g_last_status_write = std::chrono::steady_clock::now();
 
     dst::host::WriteNativeStatus(
         batch_mode,
-        anim.requested, anim.loaded, anim.failed, anim.reason,
-        fps.limit, fps.active, fps.reason);
+        anim_requested, anim_loaded, anim_failed, anim_reason,
+        fps_limit, fps_active, fps_reason);
 }
 
 } // namespace
 
 void OnInit() {
     dst::batch::Init();
+#if !defined(DST_BATCH_ONLY)
     dst::sidecar::Init();
     dst::fps::Init();
+#endif
     SyncNativeStatus(true);
 }
 
 void OnEndOfFrame() {
     dst::batch::OnEndOfFrame();
+#if !defined(DST_BATCH_ONLY)
     dst::sidecar::OnEndOfFrame();
     dst::fps::OnEndOfFrame();
+#endif
     const uint64_t frame = ++g_status_frame;
-    if (frame % 120u == 0u) {
-        SyncNativeStatus(true);
-    } else if (frame % 30u == 0u) {
-        SyncNativeStatus(false);
+    if (frame % 30u == 0u) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool heartbeat_due = !g_status_initialized ||
+            std::chrono::duration<double>(now - g_last_status_write).count() >= 2.0;
+        SyncNativeStatus(heartbeat_due);
     }
 }
 
@@ -148,13 +175,16 @@ void* LookupHookedGLProc(const char* symbol) {
         { "glBufferSubDataARB", reinterpret_cast<void*>(&Hook_glBufferSubData) },
         { "glMapBuffer", reinterpret_cast<void*>(&Hook_glMapBuffer) },
         { "glMapBufferARB", reinterpret_cast<void*>(&Hook_glMapBuffer) },
+        { "glMapBufferOES", reinterpret_cast<void*>(&Hook_glMapBuffer) },
         { "glUnmapBuffer", reinterpret_cast<void*>(&Hook_glUnmapBuffer) },
         { "glUnmapBufferARB", reinterpret_cast<void*>(&Hook_glUnmapBuffer) },
+        { "glUnmapBufferOES", reinterpret_cast<void*>(&Hook_glUnmapBuffer) },
         { "glDeleteBuffers", reinterpret_cast<void*>(&Hook_glDeleteBuffers) },
         { "glDeleteBuffersARB", reinterpret_cast<void*>(&Hook_glDeleteBuffers) },
         { "glBindVertexArray", reinterpret_cast<void*>(&Hook_glBindVertexArray) },
         { "glBindVertexArrayARB", reinterpret_cast<void*>(&Hook_glBindVertexArray) },
         { "glBindVertexArrayAPPLE", reinterpret_cast<void*>(&Hook_glBindVertexArray) },
+        { "glBindVertexArrayOES", reinterpret_cast<void*>(&Hook_glBindVertexArray) },
         { "glVertexAttribPointer", reinterpret_cast<void*>(&Hook_glVertexAttribPointer) },
         { "glVertexAttribPointerARB", reinterpret_cast<void*>(&Hook_glVertexAttribPointer) },
         { "glEnableVertexAttribArray", reinterpret_cast<void*>(&Hook_glEnableVertexAttribArray) },
@@ -174,6 +204,10 @@ void* LookupHookedGLProc(const char* symbol) {
         { "glViewport", reinterpret_cast<void*>(&Hook_glViewport) },
         { "glBindFramebuffer", reinterpret_cast<void*>(&Hook_glBindFramebuffer) },
         { "glBindFramebufferEXT", reinterpret_cast<void*>(&Hook_glBindFramebuffer) },
+        { "glBindFramebufferOES", reinterpret_cast<void*>(&Hook_glBindFramebuffer) },
+        { "glFramebufferTexture2D", reinterpret_cast<void*>(&Hook_glFramebufferTexture2D) },
+        { "glFramebufferTexture2DEXT", reinterpret_cast<void*>(&Hook_glFramebufferTexture2D) },
+        { "glFramebufferTexture2DOES", reinterpret_cast<void*>(&Hook_glFramebufferTexture2D) },
         { "glFinish", reinterpret_cast<void*>(&Hook_glFinish) },
         { "glFlush", reinterpret_cast<void*>(&Hook_glFlush) },
         { "glDrawElements", reinterpret_cast<void*>(&Hook_glDrawElements) },

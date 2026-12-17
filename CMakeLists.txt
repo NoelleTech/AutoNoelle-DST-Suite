@@ -10,11 +10,15 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-set(CORE_SOURCES
+set(CORE_BATCH_SOURCES
     platform/host.cpp
-    platform/sidecar_loader.cpp
     patch/registry.cpp
     patch/batch/batch_patch.cpp
+)
+
+set(CORE_SOURCES
+    ${CORE_BATCH_SOURCES}
+    platform/sidecar_loader.cpp
     patch/fps_unlock/fps_unlock_patch.cpp
 )
 
@@ -193,6 +197,33 @@ elseif(WIN32)
         target_link_options(dst_anim_interp PRIVATE -static -static-libgcc -static-libstdc++)
     endif()
     target_link_libraries(dst_anim_interp PRIVATE kernel32)
+
+    # DontStarveLuaJit2 native plugin target (plugin_dst_batch.dll) that attaches via
+    # Plugin SDK v1 after plugin_render_angle and auto-detects Vulkan / D3D11 / D3D9.
+    # Built in batch-only mode (anim_interp and fps_unlock disabled; jit2mod owns FPS).
+    add_library(dst_jit2_plugin SHARED
+        ${CORE_BATCH_SOURCES}
+        platform/win32/entry_jit2_plugin.cpp
+    )
+    set_target_properties(dst_jit2_plugin PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "plugin_dst_batch"
+        SUFFIX ".dll"
+    )
+    target_compile_definitions(dst_jit2_plugin PRIVATE
+        DST_BATCH_ONLY=1
+        _CRT_SECURE_NO_WARNINGS
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+    if(MSVC)
+        set_property(TARGET dst_jit2_plugin PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(dst_jit2_plugin PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(dst_jit2_plugin PRIVATE -Wall -Wextra)
+        target_link_options(dst_jit2_plugin PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
+    target_link_libraries(dst_jit2_plugin PRIVATE kernel32)
 endif()
 
 add_executable(test_batch_math patch/batch/test_batch_math.cpp)

@@ -2,7 +2,133 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <vector>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    #include <emmintrin.h>
+    #define DST_ATLAS_SSE2 1
+#else
+    #define DST_ATLAS_SSE2 0
+#endif
+
+struct AtlasUvRemap {
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float du = 0.0f;
+    float dv = 0.0f;
+    float min_u = 0.0f;
+    float max_u = 1.0f;
+    float min_v = 0.0f;
+    float max_v = 1.0f;
+};
+
+inline bool Dxt5BlockEqual(const uint8_t* a, const uint8_t* b) {
+    uint64_t a0, a1, b0, b1;
+    std::memcpy(&a0, a, 8);
+    std::memcpy(&a1, a + 8, 8);
+    std::memcpy(&b0, b, 8);
+    std::memcpy(&b1, b + 8, 8);
+    return (a0 == b0) && (a1 == b1);
+}
+
+inline bool Dxt5RleCompress(const uint8_t* src, size_t src_bytes, std::vector<uint8_t>& out) {
+    out.clear();
+    if (!src || src_bytes == 0 || (src_bytes & 15u) != 0) return false;
+    const size_t nblocks = src_bytes >> 4;
+    if (nblocks < 4) return false;
+
+    out.reserve(src_bytes / 2);
+    size_t i = 0;
+    while (i < nblocks) {
+        size_t run = 1;
+        while (i + run < nblocks && run < 32768u &&
+               Dxt5BlockEqual(src + (i << 4), src + ((i + run) << 4))) {
+            run++;
+        }
+        if (run >= 2) {
+            if (out.size() + 18u >= src_bytes) {
+                out.clear();
+                return false;
+            }
+            const uint16_t hdr = static_cast<uint16_t>(0x8000u | (run - 1u));
+            const size_t pos = out.size();
+            out.resize(pos + 18u);
+            std::memcpy(out.data() + pos, &hdr, 2);
+            std::memcpy(out.data() + pos + 2, src + (i << 4), 16);
+            i += run;
+            continue;
+        }
+
+        const size_t lit_start = i;
+        i++;
+        while (i < nblocks && (i - lit_start) < 32768u) {
+            if (i + 1 < nblocks && Dxt5BlockEqual(src + (i << 4), src + ((i + 1) << 4))) {
+                break;
+            }
+            i++;
+        }
+        const size_t lit_cnt = i - lit_start;
+        const size_t lit_bytes = lit_cnt << 4;
+        if (out.size() + 2u + lit_bytes >= src_bytes) {
+            out.clear();
+            return false;
+        }
+        const uint16_t hdr = static_cast<uint16_t>(lit_cnt - 1u);
+        const size_t pos = out.size();
+        out.resize(pos + 2u + lit_bytes);
+        std::memcpy(out.data() + pos, &hdr, 2);
+        std::memcpy(out.data() + pos + 2, src + (lit_start << 4), lit_bytes);
+    }
+    return !out.empty() && out.size() < src_bytes;
+}
+
+inline bool Dxt5RleDecompress(const uint8_t* src, size_t src_bytes, size_t expected_bytes, std::vector<uint8_t>& out) {
+    out.resize(expected_bytes);
+    if (expected_bytes == 0) return true;
+    if (!src || src_bytes == 0 || (expected_bytes & 15u) != 0) return false;
+
+    size_t sp = 0;
+    size_t dp = 0;
+    while (sp + 2u <= src_bytes) {
+        uint16_t hdr = 0;
+        std::memcpy(&hdr, src + sp, 2);
+        sp += 2u;
+        const size_t cnt = static_cast<size_t>(hdr & 0x7FFFu) + 1u;
+        const size_t bytes = cnt << 4;
+        if (dp + bytes > expected_bytes) return false;
+        if (hdr & 0x8000u) {
+            if (sp + 16u > src_bytes) return false;
+            const uint8_t* blk = src + sp;
+            sp += 16u;
+            uint8_t* dst = out.data() + dp;
+#if DST_ATLAS_SSE2
+            const __m128i vblk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk));
+            size_t k = 0;
+            for (; k + 4 <= cnt; k += 4) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ((k + 0) << 4)), vblk);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ((k + 1) << 4)), vblk);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ((k + 2) << 4)), vblk);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ((k + 3) << 4)), vblk);
+            }
+            for (; k < cnt; ++k) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (k << 4)), vblk);
+            }
+#else
+            for (size_t k = 0; k < cnt; ++k) {
+                std::memcpy(dst + (k << 4), blk, 16);
+            }
+#endif
+            dp += bytes;
+        } else {
+            if (sp + bytes > src_bytes) return false;
+            std::memcpy(out.data() + dp, src + sp, bytes);
+            sp += bytes;
+            dp += bytes;
+        }
+    }
+    return sp == src_bytes && dp == expected_bytes;
+}
 
 static constexpr int kDxt5MinLeafSize = 64;
 static constexpr int kDxt5MaxTexDim = 2048;
@@ -10,6 +136,17 @@ static constexpr int kDxt5MipLevels = 5;
 
 inline bool IsPowerOfTwo(int v) {
     return v > 0 && (v & (v - 1)) == 0;
+}
+
+inline int RoundUpPow2(int v) {
+    if (v <= 1) return 1;
+    unsigned u = static_cast<unsigned>(v - 1);
+    u |= u >> 1;
+    u |= u >> 2;
+    u |= u >> 4;
+    u |= u >> 8;
+    u |= u >> 16;
+    return static_cast<int>(u + 1u);
 }
 
 inline bool IsEligibleDxt5Dim(int w, int h, int atlas_size) {

@@ -921,6 +921,81 @@ void TestWin64ResolverRealBinary() {
                 res.queue_slot_count, res.sim_slot_count);
 }
 
+void TestPrecomputedFramePairCache() {
+    constexpr float kAngSmall = 0.03f;
+    constexpr float kAngBig = 0.78539816f; // 45 deg
+    std::vector<DstAnimElement> e0 = {
+        // 0: static unchanged bone -> should be skipped from pair.moving
+        MakeElement(1, 10, 0, 1.0f, 0.0f, 0.0f, 1.0f, 5.0f, -3.0f),
+        // 1: tiny rotation -> PrecompOp::Linear fast-path
+        MakeElement(2, 20, 0, 1.0f, 0.0f, 0.0f, 1.0f, 10.0f, 20.0f),
+        // 2: large rotation + mirror -> PrecompOp::Polar
+        MakeElement(3, 30, 0, 1.0f, 0.0f, 0.0f, -1.0f, -4.0f, 8.0f),
+        // 3: jump > 160 -> snapped
+        MakeElement(4, 40, 0, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f),
+        // 4: reordered element (moved to index 5 in f1)
+        MakeElement(5, 50, 0, 1.0f, 0.0f, 0.0f, 1.0f, 12.0f, 4.0f),
+    };
+    std::vector<DstAnimElement> e1 = {
+        MakeElement(1, 10, 0, 1.0f, 0.0f, 0.0f, 1.0f, 5.0f, -3.0f),
+        MakeElement(2, 20, 0, std::cos(kAngSmall), std::sin(kAngSmall), -std::sin(kAngSmall), std::cos(kAngSmall), 14.0f, 22.0f),
+        MakeElement(3, 30, 0, std::cos(kAngBig), std::sin(kAngBig), std::sin(kAngBig), -std::cos(kAngBig), 6.0f, 16.0f),
+        MakeElement(4, 40, 0, 1.0f, 0.0f, 0.0f, 1.0f, 300.0f, 0.0f),
+        MakeElement(9, 99, 0, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f), // inserted dummy at index 4
+        MakeElement(5, 50, 0, 1.0f, 0.0f, 0.0f, 1.0f, 20.0f, 12.0f),
+    };
+
+    DstAnimFrame f0{};
+    f0.elems = e0.data();
+    f0.num_elems = static_cast<uint32_t>(e0.size());
+    DstAnimFrame f1{};
+    f1.elems = e1.data();
+    f1.num_elems = static_cast<uint32_t>(e1.size());
+
+    DstAnimation fake_anim{};
+    FramePairCache cache;
+    bool hit = true;
+    const PrecomputedFramePair& pair = cache.GetOrBuild(&fake_anim, 0, 1, f0, f1, &hit);
+    assert(!hit);
+    assert(pair.interp_count == 4u);
+    assert(pair.snap_count == 1u);
+    assert(pair.moving.size() == 3u); // elem 0 static skipped, elem 3 snapped skipped
+
+    // Second lookup with same (anim, idx0, idx1) must hit regardless of frac!
+    bool hit2 = false;
+    const PrecomputedFramePair& pair2 = cache.GetOrBuild(&fake_anim, 0, 1, f0, f1, &hit2);
+    assert(hit2);
+    assert(&pair == &pair2);
+
+    // Compare against reference InterpolateFrameElements across multiple random-like fracs
+    const float fracs[] = {0.13f, 0.37f, 0.50f, 0.79f, 0.94f};
+    std::vector<DstAnimElement> ref_out(e0.size());
+    std::vector<DstAnimElement> fast_out(e0.size());
+    for (float frac : fracs) {
+        uint32_t ref_i = 0, ref_s = 0;
+        InterpolateFrameElements(f0, f1, frac, ref_out.data(), &ref_i, &ref_s);
+        EvaluatePrecomputedFramePair(f0, pair2, frac, fast_out.data());
+        assert(ref_i == pair2.interp_count);
+        assert(ref_s == pair2.snap_count);
+        for (size_t k = 0; k < e0.size(); ++k) {
+            assert(NearF(HalfToFloat(fast_out[k].m_a), HalfToFloat(ref_out[k].m_a), 2e-3f));
+            assert(NearF(HalfToFloat(fast_out[k].m_b), HalfToFloat(ref_out[k].m_b), 2e-3f));
+            assert(NearF(HalfToFloat(fast_out[k].m_c), HalfToFloat(ref_out[k].m_c), 2e-3f));
+            assert(NearF(HalfToFloat(fast_out[k].m_d), HalfToFloat(ref_out[k].m_d), 2e-3f));
+            assert(NearF(HalfToFloat(fast_out[k].tx), HalfToFloat(ref_out[k].tx), 5e-2f));
+            assert(NearF(HalfToFloat(fast_out[k].ty), HalfToFloat(ref_out[k].ty), 5e-2f));
+        }
+    }
+
+    // Clear invalidates cleanly
+    cache.Clear();
+    bool hit3 = true;
+    cache.GetOrBuild(&fake_anim, 0, 1, f0, f1, &hit3);
+    assert(!hit3);
+
+    std::printf("[PASS] PrecomputedFramePair + FramePairCache equivalence and hit/invalidation\n");
+}
+
 } // namespace
 
 int main() {
@@ -933,5 +1008,6 @@ int main() {
     TestActiveAnimTable();
     TestWin64ResolverSyntheticShiftedOffsets();
     TestWin64ResolverRealBinary();
+    TestPrecomputedFramePairCache();
     return 0;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 
 namespace dst::host {
@@ -38,7 +39,13 @@ void WriteNativeStatus(const char* batch_mode,
                        const char* fps_reason = "");
 
 // Idempotent one-time initialization: runs PlatformInit() followed by dst::patches::OnInit().
+extern std::atomic<bool> g_init_done;
 void EnsureInit();
+inline void EnsureInitFast() {
+    if (!g_init_done.load(std::memory_order_acquire)) {
+        EnsureInit();
+    }
+}
 
 // Implemented by the active platform entry (platform/macos/entry_macos.mm or platform/win32/entry_win32.cpp).
 void PlatformInit();

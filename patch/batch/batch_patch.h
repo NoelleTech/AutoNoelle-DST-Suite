@@ -62,6 +62,7 @@ void DST_GL_APIENTRY Hook_glClear(GLbitfield mask);
 void DST_GL_APIENTRY Hook_glScissor(GLint x, GLint y, GLsizei width, GLsizei height);
 void DST_GL_APIENTRY Hook_glViewport(GLint x, GLint y, GLsizei width, GLsizei height);
 void DST_GL_APIENTRY Hook_glBindFramebuffer(GLenum target, GLuint framebuffer);
+void DST_GL_APIENTRY Hook_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level);
 void DST_GL_APIENTRY Hook_glFinish(void);
 void DST_GL_APIENTRY Hook_glFlush(void);
 void DST_GL_APIENTRY Hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices);

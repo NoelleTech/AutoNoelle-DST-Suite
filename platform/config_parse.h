@@ -6,6 +6,9 @@
 
 namespace dst::config {
 
+constexpr int kFpsLimitVsync = -1;
+constexpr int kFpsLimitUnlimited = 0;
+
 struct NativeSettingsData {
     bool has_batch_mode = false;
     std::string batch_mode;
@@ -118,6 +121,18 @@ inline bool ParseBatchModeToken(const std::string& raw, std::string& out_mode) {
         out_mode = tok;
         return true;
     }
+    if (tok == "v3" || tok == "multi_tex") {
+        out_mode = "all";
+        return true;
+    }
+    if (tok == "dxt5_atlas" || tok == "dxt5" || tok == "v4_dxt5") {
+        out_mode = "dxt5_atlas";
+        return true;
+    }
+    if (tok == "rt_atlas" || tok == "rt" || tok == "v4_rt") {
+        out_mode = "rt_atlas";
+        return true;
+    }
     return false;
 }
 
@@ -130,8 +145,12 @@ inline bool ParseFpsLimitToken(const std::string& raw, int& out_fps) {
         ++tok_end;
     }
     const std::string tok = s.substr(0, tok_end);
+    if (tok == "-1" || tok == "vsync" || tok == "v-sync" || tok == "sync") {
+        out_fps = kFpsLimitVsync;
+        return true;
+    }
     if (tok == "0" || tok == "unlimited" || tok == "uncapped" || tok == "off" || tok == "none") {
-        out_fps = 0;
+        out_fps = kFpsLimitUnlimited;
         return true;
     }
 

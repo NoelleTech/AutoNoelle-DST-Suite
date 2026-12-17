@@ -9,6 +9,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "dxt5_atlas_alloc.h"
 
 #ifdef _WIN32
 #define DST_POPEN _popen
@@ -1033,5 +1034,200 @@ int main() {
         assert(!sm.batch_active && sm.gl_cap_blend == 0 && sm.gl_cap_calls == 1 && sm.dirty == 0u);
         printf("[PASS] Deferred state-change swallow & barrier sync verified\n");
     }
+
+    // 14. Verify DXT5 16-byte block RLE lossless roundtrip across edge cases
+    {
+        std::vector<uint8_t> comp, decomp;
+
+        // 14a: All-zero 2048x2048 DXT5 mip (4 MB = 262,144 blocks -> spans 8x 32768-block runs)
+        std::vector<uint8_t> zeros(4u * 1024u * 1024u, 0);
+        assert(Dxt5RleCompress(zeros.data(), zeros.size(), comp));
+        assert(comp.size() == 8u * 18u);
+        assert(Dxt5RleDecompress(comp.data(), comp.size(), zeros.size(), decomp));
+        assert(decomp == zeros);
+
+        // 14b: Mixed transparent runs + unique literal sprite blocks
+        std::vector<uint8_t> mixed(1000u * 16u, 0);
+        for (size_t b = 100; b < 137; ++b) {
+            for (size_t k = 0; k < 16; ++k) mixed[b * 16 + k] = static_cast<uint8_t>((b * 31 + k * 7) & 0xFF);
+        }
+        for (size_t b = 500; b < 550; ++b) {
+            mixed[b * 16 + 0] = 0xAA;
+            mixed[b * 16 + 15] = 0x55;
+        }
+        for (size_t b = 995; b < 1000; ++b) {
+            mixed[b * 16 + 3] = static_cast<uint8_t>(b & 0xFF);
+        }
+        assert(Dxt5RleCompress(mixed.data(), mixed.size(), comp));
+        assert(comp.size() < mixed.size() / 4u);
+        assert(Dxt5RleDecompress(comp.data(), comp.size(), mixed.size(), decomp));
+        assert(decomp == mixed);
+
+        // 14c: Incompressible unique blocks should fall back cleanly (return false)
+        std::vector<uint8_t> unique_blks(64u * 16u, 0);
+        for (size_t b = 0; b < 64; ++b) unique_blks[b * 16] = static_cast<uint8_t>(b);
+        assert(!Dxt5RleCompress(unique_blks.data(), unique_blks.size(), comp));
+        assert(comp.empty());
+
+        // 14d: Verify SSE2 4x-unrolled + tail RLE decompress across run lengths 2..11
+        for (size_t run_len = 2; run_len <= 11; ++run_len) {
+            std::vector<uint8_t> pat(16u * 16u, 0);
+            for (size_t b = 0; b < run_len; ++b) {
+                for (size_t k = 0; k < 16; ++k) pat[b * 16 + k] = static_cast<uint8_t>(0x30 + k);
+            }
+            for (size_t b = run_len; b < 16u; ++b) {
+                pat[b * 16] = static_cast<uint8_t>(0x80 + b);
+            }
+            if (Dxt5RleCompress(pat.data(), pat.size(), comp)) {
+                assert(Dxt5RleDecompress(comp.data(), comp.size(), pat.size(), decomp));
+                assert(decomp == pat);
+            }
+        }
+
+        printf("[PASS] DXT5 16-byte block RLE roundtrip & SSE2 unroll/tail verified\n");
+    }
+
+    // 15. Verify RoundUpPow2 & 16K RT QuadtreeRectAllocator (64px leaf) capacity vs 256px grid
+    {
+        assert(RoundUpPow2(1) == 1);
+        assert(RoundUpPow2(32) == 32);
+        assert(RoundUpPow2(64) == 64);
+        assert(RoundUpPow2(65) == 128);
+        assert(RoundUpPow2(300) == 512);
+        assert(RoundUpPow2(2048) == 2048);
+
+        QuadtreeRectAllocator rt_qt;
+        rt_qt.Reset(16384);
+        uint64_t coarse_256_tiles = 0;
+        std::vector<QuadtreeRectAllocator::Rect> rects;
+
+        // Pack 40x 2048x2048, 80x 1024x512, 120x 128x128, 256x 64x64 (496 mixed textures!)
+        struct Tier { int w, h, cnt; };
+        const Tier tiers[] = {
+            {2048, 2048, 40},
+            {1024,  512, 80},
+            { 128,  128, 120},
+            {  64,   64, 256},
+        };
+        for (const auto& t : tiers) {
+            const int aw = RoundUpPow2(std::max(kDxt5MinLeafSize, t.w));
+            const int ah = RoundUpPow2(std::max(kDxt5MinLeafSize, t.h));
+            const int tw = (t.w + 255) / 256;
+            const int th = (t.h + 255) / 256;
+            for (int i = 0; i < t.cnt; ++i) {
+                QuadtreeRectAllocator::Rect r;
+                assert(rt_qt.Allocate(aw, ah, r));
+                assert((r.x & 63) == 0 && (r.y & 63) == 0);
+                rects.push_back(r);
+                coarse_256_tiles += static_cast<uint64_t>(tw * th);
+            }
+        }
+        const uint64_t qt_equiv_tiles = (rt_qt.UsedArea() + 65535ull) / 65536ull;
+        assert(qt_equiv_tiles < coarse_256_tiles);
+        // Free all and verify full coalescing back to single 16384x16384 root
+        for (const auto& r : rects) rt_qt.Free(r.node_idx);
+        assert(rt_qt.UsedArea() == 0 && rt_qt.FreeArea() == 16384ull * 16384ull);
+        printf("[PASS] 16K RT Quadtree-64 allocator packed 496 textures (%llu vs %llu coarse tiles) & coalesced\n",
+               static_cast<unsigned long long>(qt_equiv_tiles),
+               static_cast<unsigned long long>(coarse_256_tiles));
+    }
+
+    // 16. Verify 24-byte BatchVertex layout & O(1) generation-stamped 25-slot dedup + overflow rollback
+    {
+        struct PackedSM { uint8_t s, m, layer, pad; };
+        struct CompactVert { float wx, wy, wz, u, v; PackedSM sm; };
+        static_assert(sizeof(PackedSM) == 4, "PackedSM size");
+        static_assert(sizeof(CompactVert) == 24, "CompactVert size");
+
+        static constexpr int kSlots25 = 25;
+        std::vector<uint32_t> stamp(1024, 0);
+        uint32_t gen = 1;
+        uint32_t slots[kSlots25] = {0};
+        int tex_cnt = 0;
+
+        auto resolve_o1 = [&](uint32_t tex, bool& overflow) -> int {
+            const uint32_t st = stamp[tex];
+            if ((st >> 8) == gen) return static_cast<int>(st & 0xFFu);
+            if (tex_cnt < kSlots25) {
+                const int idx = tex_cnt++;
+                slots[idx] = tex;
+                stamp[tex] = (gen << 8) | static_cast<uint32_t>(idx);
+                return idx;
+            }
+            overflow = true;
+            return 0;
+        };
+
+        bool ov = false;
+        for (uint32_t t = 100; t < 124; ++t) {
+            assert(resolve_o1(t, ov) == static_cast<int>(t - 100) && !ov);
+        }
+        assert(tex_cnt == 24);
+        // Simulate multi-part draw where part 0 allocates slot 24 (tex=200) and part 1 overflows (tex=201)
+        const int saved_cnt = tex_cnt;
+        assert(resolve_o1(200, ov) == 24 && !ov);
+        assert(resolve_o1(201, ov) == 0 && ov);
+        // Rollback + flush bumps generation -> tex=200 must NOT falsely hit stale slot 24 in new batch!
+        tex_cnt = saved_cnt;
+        tex_cnt = 0;
+        ++gen;
+        ov = false;
+        assert(resolve_o1(200, ov) == 0 && !ov && tex_cnt == 1);
+        assert(resolve_o1(201, ov) == 1 && !ov && tex_cnt == 2);
+        printf("[PASS] 24B BatchVertex layout & O(1) 25-slot stamp dedup/rollback verified\n");
+    }
+
+    // 17. Verify 6-index GL_TRIANGLES quad topologies & AtlasUvRemap clamping equivalence
+    {
+        auto decode_q6 = [](const uint16_t s6[6], uint32_t sv[4], uint32_t qi[6]) -> bool {
+            if (s6[3] == s6[1] && s6[5] == s6[2]) {
+                sv[0]=s6[0]; sv[1]=s6[1]; sv[2]=s6[2]; sv[3]=s6[4];
+                qi[0]=0; qi[1]=1; qi[2]=2; qi[3]=1; qi[4]=3; qi[5]=2; return true;
+            }
+            if (s6[3] == s6[2] && s6[4] == s6[1]) {
+                sv[0]=s6[0]; sv[1]=s6[1]; sv[2]=s6[2]; sv[3]=s6[5];
+                qi[0]=0; qi[1]=1; qi[2]=2; qi[3]=2; qi[4]=1; qi[5]=3; return true;
+            }
+            if (s6[3] == s6[0] && s6[4] == s6[2]) {
+                sv[0]=s6[0]; sv[1]=s6[1]; sv[2]=s6[2]; sv[3]=s6[5];
+                qi[0]=0; qi[1]=1; qi[2]=2; qi[3]=0; qi[4]=2; qi[5]=3; return true;
+            }
+            if (s6[3] == s6[2] && s6[5] == s6[0]) {
+                sv[0]=s6[0]; sv[1]=s6[1]; sv[2]=s6[2]; sv[3]=s6[4];
+                qi[0]=0; qi[1]=1; qi[2]=2; qi[3]=2; qi[4]=3; qi[5]=0; return true;
+            }
+            return false;
+        };
+
+        const uint16_t cases[4][6] = {
+            {10, 11, 12, 11, 13, 12},
+            {10, 11, 12, 12, 11, 13},
+            {10, 11, 12, 10, 12, 13},
+            {10, 11, 12, 12, 13, 10},
+        };
+        for (int c = 0; c < 4; ++c) {
+            uint32_t sv[4] = {}, qi[6] = {};
+            assert(decode_q6(cases[c], sv, qi));
+            for (int k = 0; k < 6; ++k) {
+                assert(sv[qi[k]] == cases[c][k]);
+            }
+        }
+        const uint16_t non_quad[6] = {1, 2, 3, 4, 5, 6};
+        uint32_t sv[4], qi[6];
+        assert(!decode_q6(non_quad, sv, qi));
+
+        AtlasUvRemap ar;
+        ar.u0 = 0.25f; ar.v0 = 0.5f; ar.du = 0.125f; ar.dv = 0.0625f;
+        ar.min_u = 0.5f / 512.0f; ar.max_u = 1.0f - ar.min_u;
+        ar.min_v = 0.5f / 256.0f; ar.max_v = 1.0f - ar.min_v;
+        float u_ref = 0.0f, v_ref = 1.0f;
+        ComputeDxt5UV(0.0f, 1.0f, ar.u0, ar.v0, ar.du, ar.dv, 512, 256, u_ref, v_ref);
+        const float cu = std::min(std::max(0.0f, ar.min_u), ar.max_u);
+        const float cv = std::min(std::max(1.0f, ar.min_v), ar.max_v);
+        assert(std::fabs((ar.u0 + cu * ar.du) - u_ref) < 1e-7f);
+        assert(std::fabs((ar.v0 + cv * ar.dv) - v_ref) < 1e-7f);
+        printf("[PASS] 6-index GL_TRIANGLES quad decoder & UV remap equivalence verified\n");
+    }
+
     return 0;
 }

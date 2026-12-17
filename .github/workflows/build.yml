@@ -43,64 +43,91 @@ jobs:
       - name: Run unit tests
         run: ctest --test-dir build -C Release --output-on-failure
 
-      - name: Verify opengl32.dll and dst_anim_interp.dll exports and dependencies
+      - name: Verify built DLL exports and dependencies
         shell: pwsh
         run: |
           $dll = "build/Release/opengl32.dll"
+          $glesDll = "build/Release/libGLESv2.dll"
+          $eglDll = "build/Release/libEGL.dll"
           $animDll = "build/Release/dst_anim_interp.dll"
-          if (-not (Test-Path $dll)) {
-            throw "Missing built DLL: $dll"
-          }
-          if (-not (Test-Path $animDll)) {
-            throw "Missing built sidecar DLL: $animDll"
-          }
-
-          $exportsOut = & dumpbin /EXPORTS $dll
-          if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed on $dll" }
-
-          $exportedNames = @()
-          foreach ($line in $exportsOut) {
-            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') {
-              $exportedNames += $matches[1]
+          $jit2Dll = "build/Release/plugin_dst_batch.dll"
+          foreach ($f in @($dll, $glesDll, $eglDll, $animDll, $jit2Dll)) {
+            if (-not (Test-Path $f)) {
+              throw "Missing built DLL: $f"
             }
           }
 
+          function Get-DllExports([string]$path) {
+            $out = & dumpbin /EXPORTS $path
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed on $path" }
+            $names = @()
+            foreach ($line in $out) {
+              if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') {
+                if ($matches[1] -ne '[NONAME]') {
+                  $names += $matches[1]
+                }
+              }
+            }
+            return $names
+          }
+
+          $exportedNames = Get-DllExports $dll
           Write-Host "Exported symbols count (opengl32.dll): $($exportedNames.Count)"
           if ($exportedNames.Count -ne 361) {
             throw "Expected 361 exports in $dll, got $($exportedNames.Count)"
           }
-
           $decorated = $exportedNames | Where-Object { $_ -match '@' }
           if ($decorated.Count -gt 0) {
-            throw "Found decorated export names: $($decorated -join ', ')"
+            throw "Found decorated export names in ${dll}: $($decorated -join ', ')"
           }
-
-          $required = @(
-            'glDrawElements', 'glBindTexture', 'glTexSubImage2D', 'glGetString',
-            'wglGetProcAddress', 'wglMakeCurrent', 'wglSwapBuffers', 'wglDeleteContext'
-          )
-          foreach ($sym in $required) {
+          foreach ($sym in @('glDrawElements', 'glBindTexture', 'glTexSubImage2D', 'glGetString',
+                             'wglGetProcAddress', 'wglMakeCurrent', 'wglSwapBuffers', 'wglDeleteContext')) {
             if ($exportedNames -notcontains $sym) {
-              throw "Missing required export: $sym"
+              throw "Missing required export in ${dll}: $sym"
             }
           }
 
-          $animExportsOut = & dumpbin /EXPORTS $animDll
-          if ($LASTEXITCODE -ne 0) { throw "dumpbin /EXPORTS failed on $animDll" }
-          $animExports = @()
-          foreach ($line in $animExportsOut) {
-            if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') {
-              $animExports += $matches[1]
+          $glesExports = Get-DllExports $glesDll
+          Write-Host "Exported named symbols count (libGLESv2.dll): $($glesExports.Count)"
+          $glesDec = $glesExports | Where-Object { $_ -match '@' }
+          if ($glesDec.Count -gt 0) {
+            throw "Found decorated export names in ${glesDll}: $($glesDec -join ', ')"
+          }
+          foreach ($sym in @('glDrawElements', 'glBindTexture', 'glUseProgram', 'dst_angle_ensure_init',
+                             'dst_angle_on_swap_buffers', 'dst_angle_switch_backend')) {
+            if ($glesExports -notcontains $sym) {
+              throw "Missing required export in ${glesDll}: $sym"
             }
           }
+
+          $eglExports = Get-DllExports $eglDll
+          Write-Host "Exported symbols count (libEGL.dll): $($eglExports.Count)"
+          $eglDec = $eglExports | Where-Object { $_ -match '@' }
+          if ($eglDec.Count -gt 0) {
+            throw "Found decorated export names in ${eglDll}: $($eglDec -join ', ')"
+          }
+          foreach ($sym in @('eglSwapBuffers', 'eglSwapInterval', 'eglMakeCurrent', 'eglDestroyContext', 'eglGetProcAddress')) {
+            if ($eglExports -notcontains $sym) {
+              throw "Missing required export in ${eglDll}: $sym"
+            }
+          }
+
+          $animExports = Get-DllExports $animDll
           foreach ($sym in @('dst_plugin_init', 'dst_plugin_on_end_of_frame')) {
             if ($animExports -notcontains $sym) {
               throw "Missing required sidecar export in ${animDll}: $sym"
             }
           }
 
+          $jit2Exports = Get-DllExports $jit2Dll
+          foreach ($sym in @('ds_plugin_sdk_version', 'ds_plugin_register_v1')) {
+            if ($jit2Exports -notcontains $sym) {
+              throw "Missing required jit2 plugin export in ${jit2Dll}: $sym"
+            }
+          }
+
           $forbidden = @('opengl32.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')
-          foreach ($target in @($dll, $animDll)) {
+          foreach ($target in @($dll, $glesDll, $eglDll, $animDll, $jit2Dll)) {
             $depsOut = & dumpbin /DEPENDENTS $target
             if ($LASTEXITCODE -ne 0) { throw "dumpbin /DEPENDENTS failed on $target" }
             $deps = @()
@@ -120,12 +147,22 @@ jobs:
       - name: Stage artifact
         shell: pwsh
         run: |
-          $dest = "artifact/${{ matrix.subdir }}"
+          $glDest = "artifact/opengl_proxy/${{ matrix.subdir }}"
+          $angleDest = "artifact/angle_proxy/${{ matrix.subdir }}"
           $optDest = "artifact/optional_anim_interp/${{ matrix.subdir }}"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          New-Item -ItemType Directory -Force -Path $optDest | Out-Null
-          Copy-Item "build/Release/opengl32.dll" "$dest/opengl32.dll"
+          New-Item -ItemType Directory -Force -Path $glDest, $angleDest, $optDest | Out-Null
+          Copy-Item "build/Release/opengl32.dll" "$glDest/opengl32.dll"
+          Copy-Item "build/Release/libGLESv2.dll" "$angleDest/libGLESv2.dll"
+          Copy-Item "build/Release/libEGL.dll" "$angleDest/libEGL.dll"
           Copy-Item "build/Release/dst_anim_interp.dll" "$optDest/dst_anim_interp.dll"
+          Copy-Item -Recurse "mod/dst_native_settings" "artifact/mods/dst_native_settings"
+          if ("${{ matrix.name }}" -eq "win64") {
+            New-Item -ItemType Directory -Force -Path "artifact/jit2_plugin" | Out-Null
+            Copy-Item -Recurse "mod/dst_render_batch" "artifact/jit2_plugin/dst_render_batch"
+            Copy-Item "build/Release/plugin_dst_batch.dll" "artifact/jit2_plugin/dst_render_batch/plugin_dst_batch.dll"
+            Copy-Item -Recurse "mod/plugin_dst_batch" "artifact/jit2_plugin/plugin_dst_batch"
+            Copy-Item "build/Release/plugin_dst_batch.dll" "artifact/jit2_plugin/plugin_dst_batch/plugin_dst_batch.dll"
+          }
           Copy-Item "README.md" "artifact/README.md"
 
       - name: Upload artifact
@@ -166,10 +203,11 @@ jobs:
 
       - name: Stage artifact
         run: |
-          mkdir -p artifact artifact/optional_anim_interp
+          mkdir -p artifact artifact/optional_anim_interp artifact/mods
           cp build/libdst_batch.dylib artifact/libdst_batch.dylib
           cp build/libdst_anim_interp.dylib artifact/optional_anim_interp/libdst_anim_interp.dylib
           cp platform/macos/launch_dst.sh artifact/launch_dst.sh
+          cp -R mod/dst_native_settings artifact/mods/dst_native_settings
           cp README.md artifact/README.md
 
       - name: Upload artifact

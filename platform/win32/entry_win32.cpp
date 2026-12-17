@@ -30,6 +30,7 @@ PFN_glEnableVertexAttribArray real_glEnableVertexAttribArray = nullptr;
 PFN_glDisableVertexAttribArray real_glDisableVertexAttribArray = nullptr;
 PFN_glBindVertexArray real_glBindVertexArray = nullptr;
 PFN_glGenVertexArrays real_glGenVertexArrays = nullptr;
+PFN_glDeleteVertexArrays real_glDeleteVertexArrays = nullptr;
 PFN_glGenVertexArraysAPPLE real_glGenVertexArraysAPPLE = nullptr;
 PFN_glBindVertexArrayAPPLE real_glBindVertexArrayAPPLE = nullptr;
 PFN_glUseProgram real_glUseProgram = nullptr;
@@ -62,7 +63,19 @@ PFN_glActiveTexture real_glActiveTexture = nullptr;
 PFN_glCompressedTexImage2D real_glCompressedTexImage2D = nullptr;
 PFN_glCompressedTexSubImage2D real_glCompressedTexSubImage2D = nullptr;
 PFN_glBindFramebuffer real_glBindFramebuffer = nullptr;
+PFN_glGenFramebuffers real_glGenFramebuffers = nullptr;
+PFN_glDeleteFramebuffers real_glDeleteFramebuffers = nullptr;
+PFN_glFramebufferTexture2D real_glFramebufferTexture2D = nullptr;
+PFN_glCheckFramebufferStatus real_glCheckFramebufferStatus = nullptr;
+PFN_glGenerateMipmap real_glGenerateMipmap = nullptr;
 PFN_glBlendFuncSeparate real_glBlendFuncSeparate = nullptr;
+PFN_glMapBufferRange real_glMapBufferRange = nullptr;
+PFN_glGenSamplers real_glGenSamplers = nullptr;
+PFN_glDeleteSamplers real_glDeleteSamplers = nullptr;
+PFN_glBindSampler real_glBindSampler = nullptr;
+PFN_glSamplerParameteri real_glSamplerParameteri = nullptr;
+PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
+PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
 
 // GL 1.1 function pointers (18)
 PFN_glBindTexture real_glBindTexture = nullptr;
@@ -83,6 +96,15 @@ PFN_glFlush real_glFlush = nullptr;
 PFN_glDrawElements real_glDrawElements = nullptr;
 PFN_glDrawArrays real_glDrawArrays = nullptr;
 PFN_glGetString real_glGetString = nullptr;
+PFN_glGetIntegerv real_glGetIntegerv = nullptr;
+PFN_glGenTextures real_glGenTextures = nullptr;
+PFN_glTexParameteri real_glTexParameteri = nullptr;
+PFN_glGetTexParameteriv real_glGetTexParameteriv = nullptr;
+PFN_glGetError real_glGetError = nullptr;
+PFN_glGetFloatv real_glGetFloatv = nullptr;
+PFN_glGetBooleanv real_glGetBooleanv = nullptr;
+PFN_glIsEnabled real_glIsEnabled = nullptr;
+PFN_glClearColor real_glClearColor = nullptr;
 
 } // namespace dst::gl
 
@@ -144,6 +166,15 @@ void LoadRealOpenGL32() {
         load11(real_glDrawElements, "glDrawElements");
         load11(real_glDrawArrays, "glDrawArrays");
         load11(real_glGetString, "glGetString");
+        load11(real_glGetIntegerv, "glGetIntegerv");
+        load11(real_glGenTextures, "glGenTextures");
+        load11(real_glTexParameteri, "glTexParameteri");
+        load11(real_glGetTexParameteriv, "glGetTexParameteriv");
+        load11(real_glGetError, "glGetError");
+        load11(real_glGetFloatv, "glGetFloatv");
+        load11(real_glGetBooleanv, "glGetBooleanv");
+        load11(real_glIsEnabled, "glIsEnabled");
+        load11(real_glClearColor, "glClearColor");
 
         load11(real_wglGetProcAddress, "wglGetProcAddress");
         load11(real_wglMakeCurrent, "wglMakeCurrent");
@@ -194,6 +225,7 @@ void EnsureContextFunctionsLoaded() {
     ResolveExt(real_glDisableVertexAttribArray, "glDisableVertexAttribArray", "glDisableVertexAttribArrayARB");
     ResolveExt(real_glBindVertexArray, "glBindVertexArray", "glBindVertexArrayARB");
     ResolveExt(real_glGenVertexArrays, "glGenVertexArrays", "glGenVertexArraysARB");
+    ResolveExt(real_glDeleteVertexArrays, "glDeleteVertexArrays", "glDeleteVertexArraysARB");
     real_glGenVertexArraysAPPLE = nullptr;
     real_glBindVertexArrayAPPLE = nullptr;
     ResolveExt(real_glUseProgram, "glUseProgram", "glUseProgramObjectARB");
@@ -226,7 +258,19 @@ void EnsureContextFunctionsLoaded() {
     ResolveExt(real_glCompressedTexImage2D, "glCompressedTexImage2D", "glCompressedTexImage2DARB");
     ResolveExt(real_glCompressedTexSubImage2D, "glCompressedTexSubImage2D", "glCompressedTexSubImage2DARB");
     ResolveExt(real_glBindFramebuffer, "glBindFramebuffer", "glBindFramebufferEXT");
+    ResolveExt(real_glGenFramebuffers, "glGenFramebuffers", "glGenFramebuffersEXT");
+    ResolveExt(real_glDeleteFramebuffers, "glDeleteFramebuffers", "glDeleteFramebuffersEXT");
+    ResolveExt(real_glFramebufferTexture2D, "glFramebufferTexture2D", "glFramebufferTexture2DEXT");
+    ResolveExt(real_glCheckFramebufferStatus, "glCheckFramebufferStatus", "glCheckFramebufferStatusEXT");
+    ResolveExt(real_glGenerateMipmap, "glGenerateMipmap", "glGenerateMipmapEXT");
     ResolveExt(real_glBlendFuncSeparate, "glBlendFuncSeparate", "glBlendFuncSeparateEXT");
+    ResolveExt(real_glMapBufferRange, "glMapBufferRange");
+    ResolveExt(real_glGenSamplers, "glGenSamplers");
+    ResolveExt(real_glDeleteSamplers, "glDeleteSamplers");
+    ResolveExt(real_glBindSampler, "glBindSampler");
+    ResolveExt(real_glSamplerParameteri, "glSamplerParameteri");
+    ResolveExt(real_glCompressedTexImage3D, "glCompressedTexImage3D", "glCompressedTexImage3DARB");
+    ResolveExt(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DARB");
 
     if (real_glUseProgram != nullptr && real_glBindBuffer != nullptr) {
         g_ext_loaded.store(true, std::memory_order_release);

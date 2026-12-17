@@ -50,22 +50,63 @@ bool IsAnimInterpRequested() {
     return requested;
 }
 
-std::string GetSelfDir() {
 #ifdef _WIN32
+std::string WideToUtf8(const std::wstring& wide) {
+    if (wide.empty()) return {};
+    const int n = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring GetSelfDirW() {
     HMODULE self_mod = nullptr;
-    if (!GetModuleHandleExA(
+    if (!GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(&GetSelfDir),
+            reinterpret_cast<LPCWSTR>(&GetSelfDirW),
             &self_mod) || !self_mod) {
         return {};
     }
-    char buf[4096] = {};
-    DWORD len = GetModuleFileNameA(self_mod, buf, static_cast<DWORD>(sizeof(buf) - 1));
-    if (len == 0 || len >= sizeof(buf)) return {};
-    std::string full(buf, len);
-    size_t pos = full.find_last_of("\\/");
-    return pos == std::string::npos ? std::string() : full.substr(0, pos);
+    wchar_t buf[4096] = {};
+    DWORD len = GetModuleFileNameW(self_mod, buf, static_cast<DWORD>((sizeof(buf) / sizeof(buf[0])) - 1));
+    if (len == 0 || len >= (sizeof(buf) / sizeof(buf[0]))) return {};
+    std::wstring full(buf, len);
+    size_t pos = full.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? std::wstring() : full.substr(0, pos);
+}
+
+std::wstring GetExeDirW() {
+    wchar_t buf[4096] = {};
+    DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>((sizeof(buf) / sizeof(buf[0])) - 1));
+    if (len == 0 || len >= (sizeof(buf) / sizeof(buf[0]))) return {};
+    std::wstring full(buf, len);
+    size_t pos = full.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? std::wstring() : full.substr(0, pos);
+}
+
+std::wstring GetAnimInterpSidecarPathW() {
+    const wchar_t* name = L"dst_anim_interp.dll";
+    std::wstring dir = GetSelfDirW();
+    std::wstring primary = dir.empty() ? std::wstring(name) : (dir + L"\\" + name);
+    const DWORD attrs = GetFileAttributesW(primary.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return primary;
+    }
+    std::wstring exe_dir = GetExeDirW();
+    if (!exe_dir.empty() && exe_dir != dir) {
+        std::wstring fallback = exe_dir + L"\\" + name;
+        const DWORD fb_attrs = GetFileAttributesW(fallback.c_str());
+        if (fb_attrs != INVALID_FILE_ATTRIBUTES && (fb_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return fallback;
+        }
+    }
+    return primary;
+}
 #else
+std::string GetSelfDir() {
     Dl_info info{};
     if (dladdr(reinterpret_cast<const void*>(&GetSelfDir), &info) == 0 || !info.dli_fname) {
         return {};
@@ -73,19 +114,14 @@ std::string GetSelfDir() {
     std::string full(info.dli_fname);
     size_t pos = full.find_last_of('/');
     return pos == std::string::npos ? std::string() : full.substr(0, pos);
-#endif
 }
 
 std::string GetAnimInterpSidecarPath() {
     std::string dir = GetSelfDir();
-#ifdef _WIN32
-    const char* name = "dst_anim_interp.dll";
-    return dir.empty() ? std::string(name) : (dir + "\\" + name);
-#else
     const char* name = "libdst_anim_interp.dylib";
     return dir.empty() ? std::string(name) : (dir + "/" + name);
-#endif
 }
+#endif
 
 size_t CopyStringToBuf(const std::string& src, char* out_buf, size_t out_cap) {
     if (out_buf && out_cap > 0) {
@@ -127,20 +163,20 @@ bool TryLoadAnimInterp() {
         return true;
     }
 
-    const std::string path = GetAnimInterpSidecarPath();
-    std::FILE* probe = std::fopen(path.c_str(), "rb");
-    if (!probe) {
+#ifdef _WIN32
+    const std::wstring wpath = GetAnimInterpSidecarPathW();
+    const std::string path = WideToUtf8(wpath);
+    const DWORD attrs = GetFileAttributesW(wpath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
         g_last_reason = "sidecar_not_found";
         dst::host::LogMsg("[DSTHost] anim_interp enable failed: sidecar not found at %s", path.c_str());
         return false;
     }
-    std::fclose(probe);
 
-#ifdef _WIN32
-    HMODULE mod = LoadLibraryA(path.c_str());
+    HMODULE mod = LoadLibraryW(wpath.c_str());
     if (!mod) {
         g_last_reason = "load_failed";
-        dst::host::LogMsg("[DSTHost] anim_interp enable failed: LoadLibraryA(%s) error=%lu",
+        dst::host::LogMsg("[DSTHost] anim_interp enable failed: LoadLibraryW(%s) error=%lu",
                           path.c_str(), static_cast<unsigned long>(GetLastError()));
         return false;
     }
@@ -155,6 +191,15 @@ bool TryLoadAnimInterp() {
         return false;
     }
 #else
+    const std::string path = GetAnimInterpSidecarPath();
+    std::FILE* probe = std::fopen(path.c_str(), "rb");
+    if (!probe) {
+        g_last_reason = "sidecar_not_found";
+        dst::host::LogMsg("[DSTHost] anim_interp enable failed: sidecar not found at %s", path.c_str());
+        return false;
+    }
+    std::fclose(probe);
+
     void* mod = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!mod) {
         const char* err = dlerror();

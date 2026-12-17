@@ -6,6 +6,9 @@
 
 namespace dst::config {
 
+constexpr int kFpsLimitVsync = -1;
+constexpr int kFpsLimitUnlimited = 0;
+
 struct NativeSettingsData {
     bool has_batch_mode = false;
     std::string batch_mode;
@@ -130,8 +133,12 @@ inline bool ParseFpsLimitToken(const std::string& raw, int& out_fps) {
         ++tok_end;
     }
     const std::string tok = s.substr(0, tok_end);
+    if (tok == "-1" || tok == "vsync" || tok == "v-sync" || tok == "sync") {
+        out_fps = kFpsLimitVsync;
+        return true;
+    }
     if (tok == "0" || tok == "unlimited" || tok == "uncapped" || tok == "off" || tok == "none") {
-        out_fps = 0;
+        out_fps = kFpsLimitUnlimited;
         return true;
     }
 

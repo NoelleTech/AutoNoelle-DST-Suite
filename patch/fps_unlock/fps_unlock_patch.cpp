@@ -25,7 +25,7 @@ namespace dst::fps {
 
 namespace {
 
-constexpr int kDefaultFpsLimit = 0; // 0 = Unlimited
+constexpr int kDefaultFpsLimit = dst::config::kFpsLimitUnlimited; // 0 = Unlimited
 
 std::atomic<int> g_fps_limit{kDefaultFpsLimit};
 std::atomic<bool> g_active{false};
@@ -307,7 +307,9 @@ void ApplyWin64FpsLimit(int fps_limit, bool force_subobj) {
 
         if (limit_changed) {
             g_last_applied_fps = fps_limit;
-            if (fps_limit <= 0) {
+            if (fps_limit == dst::config::kFpsLimitVsync) {
+                dst::host::LogMsg("FPS_UNLOCK: applied limit=vsync (ft=0.0, swap_interval=1)");
+            } else if (fps_limit <= 0) {
                 dst::host::LogMsg("FPS_UNLOCK: applied limit=unlimited (ft=0.0, swap_interval=0)");
             } else {
                 dst::host::LogMsg(
@@ -368,8 +370,11 @@ int GetDesiredSwapInterval() {
         return -1;
     }
     const int limit = g_fps_limit.load(std::memory_order_acquire);
+    if (limit == dst::config::kFpsLimitVsync) {
+        return 1;
+    }
     // Disable VSync when unlocked (0) or above 60 FPS so D3D9 VSync never caps or halves frame rate.
-    if (limit <= 0 || limit > 60) {
+    if (limit == dst::config::kFpsLimitUnlimited || limit > 60) {
         return 0;
     }
     return -1;

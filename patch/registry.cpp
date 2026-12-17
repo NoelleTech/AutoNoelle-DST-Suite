@@ -17,7 +17,7 @@ bool g_last_anim_requested = false;
 bool g_last_anim_loaded = false;
 bool g_last_anim_failed = false;
 std::string g_last_anim_reason;
-int g_last_fps_limit = -1;
+int g_last_fps_limit = -999;
 bool g_last_fps_active = false;
 std::string g_last_fps_reason;
 bool g_status_initialized = false;

@@ -30,6 +30,7 @@ local TEXT = IS_ZH and {
     FPS_LABEL = "渲染帧率上限",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "关闭",
     ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "开启",
+    FPS_VSYNC = "垂直同步",
     FPS_UNLIMITED = "无限制",
     BATCH_TIP_BASE = "合并相同状态的动画渲染批次以显著降低 Draw Call 与 CPU 开销（点击应用后约 0.5 秒热生效）。",
     ANIM_TIP_BASE = "在固定逻辑步（30 FPS）之间对骨骼关键帧进行平滑补帧，匹配高刷新率显示（点击应用后在下一逻辑帧边界热生效）。",
@@ -46,6 +47,7 @@ local TEXT = IS_ZH and {
     ANIM_INIT_FAILED = "开启失败：补间模块初始化或特征码挂载失败（请查看 dst_batch_stats.log）",
     ANIM_LOAD_FAILED = "开启失败：旁挂模块加载失败（请查看 dst_batch_stats.log）",
     ANIM_ERROR = "开启失败：%s",
+    FPS_ACTIVE_VSYNC = "已解除 60 帧限制（当前：垂直同步，跟随显示器刷新率；独占全屏取决于全屏刷新率设置）",
     FPS_ACTIVE_UNLIMITED = "已解除 60 帧限制（当前：无限制，垂直同步已关闭）",
     FPS_ACTIVE_UNLOCKED = "已生效（上限 %d FPS，垂直同步已关闭）",
     FPS_ACTIVE_DEFAULT = "已生效（上限 %d FPS，保持原版垂直同步）",
@@ -58,6 +60,7 @@ local TEXT = IS_ZH and {
     FPS_LABEL = "Render FPS Limit",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "Disabled",
     ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "Enabled",
+    FPS_VSYNC = "VSync",
     FPS_UNLIMITED = "Unlimited",
     BATCH_TIP_BASE = "Batches compatible animation draws to reduce draw calls and CPU overhead (hot-applies in ~0.5s on Apply).",
     ANIM_TIP_BASE = "Interpolates skeletal keyframe poses between 30 FPS sim ticks for high-refresh displays (hot-arms on next sim tick).",
@@ -74,6 +77,7 @@ local TEXT = IS_ZH and {
     ANIM_INIT_FAILED = "Enable failed: sidecar init/hook failed (see dst_batch_stats.log)",
     ANIM_LOAD_FAILED = "Enable failed: failed to load sidecar library (see dst_batch_stats.log)",
     ANIM_ERROR = "Enable failed: %s",
+    FPS_ACTIVE_VSYNC = "Unlocked (VSync, matches display refresh rate; exclusive fullscreen uses fullscreen refresh setting)",
     FPS_ACTIVE_UNLIMITED = "Unlocked (Unlimited, VSync off)",
     FPS_ACTIVE_UNLOCKED = "Active (%d FPS cap, VSync off)",
     FPS_ACTIVE_DEFAULT = "Active (%d FPS cap, default VSync)",
@@ -95,7 +99,7 @@ local cached_fps_limit = 0
 local cached_status = nil
 local cached_status_alive = false
 
-local FPS_PRESETS = { 60, 90, 120, 144, 240, 0 }
+local FPS_PRESETS = { 60, 90, 120, 144, 240, -1, 0 }
 
 local function NormalizeBatchMode(mode)
     if mode == "off" then
@@ -127,6 +131,9 @@ local function NormalizeFpsLimit(val)
     end
     if type(val) == "string" then
         local lower = string.lower(val)
+        if lower == "vsync" or lower == "v-sync" or lower == "sync" or lower == "-1" then
+            return -1
+        end
         if lower == "unlimited" or lower == "uncapped" or lower == "off" or lower == "none" or lower == "0" then
             return 0
         end
@@ -134,7 +141,10 @@ local function NormalizeFpsLimit(val)
     end
     if type(val) == "number" then
         local n = math.floor(val + 0.5)
-        if n <= 0 then
+        if n == -1 then
+            return -1
+        end
+        if n == 0 then
             return 0
         end
         if n >= 30 and n <= 1000 then
@@ -286,7 +296,9 @@ local function BuildFpsTooltip(status, alive)
     local line
     if status.fps_active then
         local lim = NormalizeFpsLimit(status.fps_limit)
-        if lim <= 0 then
+        if lim == -1 then
+            line = TEXT.FPS_ACTIVE_VSYNC
+        elseif lim == 0 then
             line = TEXT.FPS_ACTIVE_UNLIMITED
         elseif lim > 60 then
             line = string.format(TEXT.FPS_ACTIVE_UNLOCKED, lim)
@@ -408,8 +420,16 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
     }
     local fps_options = {}
     for _, v in ipairs(FPS_PRESETS) do
+        local label
+        if v == -1 then
+            label = TEXT.FPS_VSYNC
+        elseif v == 0 then
+            label = TEXT.FPS_UNLIMITED
+        else
+            label = string.format("%d FPS", v)
+        end
         table.insert(fps_options, {
-            text = (v == 0) and TEXT.FPS_UNLIMITED or string.format("%d FPS", v),
+            text = label,
             data = v,
         })
     end

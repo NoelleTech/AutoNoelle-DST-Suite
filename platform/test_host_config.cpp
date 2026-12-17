@@ -39,7 +39,11 @@ void TestToggleAndBatchTokens() {
     Check(!dst::config::ParseBatchModeToken("invalid", mode), "ParseBatchModeToken invalid");
     Check(!dst::config::ParseBatchModeToken("   ", mode), "ParseBatchModeToken blank");
 
-    int fps = -1;
+    int fps = -999;
+    Check(dst::config::ParseFpsLimitToken("-1", fps) && fps == dst::config::kFpsLimitVsync, "ParseFpsLimitToken -1 (vsync)");
+    Check(dst::config::ParseFpsLimitToken("  VSync \n", fps) && fps == dst::config::kFpsLimitVsync, "ParseFpsLimitToken vsync");
+    Check(dst::config::ParseFpsLimitToken("v-sync # match display", fps) && fps == dst::config::kFpsLimitVsync, "ParseFpsLimitToken v-sync");
+    Check(dst::config::ParseFpsLimitToken("sync", fps) && fps == dst::config::kFpsLimitVsync, "ParseFpsLimitToken sync");
     Check(dst::config::ParseFpsLimitToken("0", fps) && fps == 0, "ParseFpsLimitToken 0");
     Check(dst::config::ParseFpsLimitToken("  UNLIMITED \n", fps) && fps == 0, "ParseFpsLimitToken unlimited");
     Check(dst::config::ParseFpsLimitToken("off", fps) && fps == 0, "ParseFpsLimitToken off");
@@ -49,7 +53,7 @@ void TestToggleAndBatchTokens() {
     Check(dst::config::ParseFpsLimitToken("240", fps) && fps == 240, "ParseFpsLimitToken 240");
     Check(dst::config::ParseFpsLimitToken("1000", fps) && fps == 1000, "ParseFpsLimitToken 1000");
     Check(!dst::config::ParseFpsLimitToken("", fps), "ParseFpsLimitToken empty");
-    Check(!dst::config::ParseFpsLimitToken("-1", fps), "ParseFpsLimitToken negative");
+    Check(!dst::config::ParseFpsLimitToken("-2", fps), "ParseFpsLimitToken negative");
     Check(!dst::config::ParseFpsLimitToken("15", fps), "ParseFpsLimitToken below 30");
     Check(!dst::config::ParseFpsLimitToken("1001", fps), "ParseFpsLimitToken above 1000");
     Check(!dst::config::ParseFpsLimitToken("fast", fps), "ParseFpsLimitToken invalid");
@@ -90,6 +94,14 @@ void TestKleiPersistentJson() {
     const std::string fps_only_raw = "{\"fps_limit\":\"unlimited\"}";
     Check(dst::config::ParseNativeSettingsJson(fps_only_raw, data), "Parse fps_limit-only json");
     Check(data.has_fps_limit && data.fps_limit == 0, "fps_limit unlimited == 0");
+
+    const std::string fps_vsync_num_raw = "{\"fps_limit\":-1}";
+    Check(dst::config::ParseNativeSettingsJson(fps_vsync_num_raw, data), "Parse numeric vsync fps_limit json");
+    Check(data.has_fps_limit && data.fps_limit == dst::config::kFpsLimitVsync, "fps_limit -1 == vsync");
+
+    const std::string fps_vsync_str_raw = "{\"fps_limit\":\"vsync\"}";
+    Check(dst::config::ParseNativeSettingsJson(fps_vsync_str_raw, data), "Parse string vsync fps_limit json");
+    Check(data.has_fps_limit && data.fps_limit == dst::config::kFpsLimitVsync, "fps_limit 'vsync' == vsync");
 
     Check(!dst::config::ParseNativeSettingsJson("", data), "Reject empty json");
     Check(!dst::config::ParseNativeSettingsJson("not json at all", data), "Reject non-json");

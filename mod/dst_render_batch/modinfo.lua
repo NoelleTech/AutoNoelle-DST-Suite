@@ -14,8 +14,8 @@ name = tr({
     zh = "原生渲染合批 (LuaJIT2 插件)",
 })
 description = tr({
-    en = "Native GL/Vulkan animation batching plugin for DontStarveLuaJit2 with hot-switchable modes (V3 Multi-Tex / V4 DXT5 Array Atlas / V4 RT Atlas) in Settings -> Graphics. Windows x64 client-only; batching only (no anim interpolation, no FPS unlock).",
-    zh = "面向 DontStarveLuaJit2 的原生 GL/Vulkan 动画合批插件，支持在「设置 → 画面」中热切换 V3 多纹理 / V4 DXT5 数组图集 / V4 RT 图集。仅 Windows x64 客户端，纯合批功能（不含补间与帧率解锁）。",
+    en = "Native GL/Vulkan animation batching + FPS unlock plugin for DontStarveLuaJit2 with hot-switchable modes (V3 Multi-Tex / V4 DXT5 Array Atlas / V4 RT Atlas) and Render FPS Limit in Settings -> Graphics. Windows x64 client-only.",
+    zh = "面向 DontStarveLuaJit2 的原生 GL/Vulkan 动画合批与帧率解锁插件，支持在「设置 → 画面」中热切换 V3 多纹理 / V4 DXT5 数组图集 / V4 RT 图集以及渲染帧率上限（60~240 / 垂直同步 / 无限制）。仅 Windows x64 客户端。",
 })
 author = "AutoNoelle"
 version = "1.0.0"
@@ -67,6 +67,31 @@ configuration_options = {
         },
         default = "follow",
         disabled_value = "off",
+        disabled_by = {
+            option = "EnableRenderBatch",
+            value = false,
+            reason = tr({ en = "Requires Render Batch plugin enabled", zh = "需要先启用渲染合批插件" }),
+        },
+    },
+    {
+        name = "RenderFpsLimit",
+        label = tr({ en = "Render FPS limit (hot-switch)", zh = "渲染帧率上限（热切换）" }),
+        hover = tr({
+            en = "Unlock 60 FPS cap (sim stays 30 FPS). Choose 'Follow Graphics' to keep your in-game Settings -> Graphics selection. Disable LuaJIT2's built-in Render FPS plugin if using this.",
+            zh = "解除原版 60 帧渲染上限（逻辑仍为 30 FPS）。选“跟随画面设置”则保留「设置 → 画面」热切换结果；使用此项时请关闭 LuaJIT2 自带的渲染帧率插件以避免冲突。",
+        }),
+        options = {
+            { description = tr({ en = "Follow Graphics", zh = "跟随画面设置" }), data = "follow" },
+            { description = tr({ en = "Unlimited", zh = "无限制" }), data = 0 },
+            { description = tr({ en = "VSync", zh = "垂直同步" }), data = -1 },
+            { description = "240 FPS", data = 240 },
+            { description = "144 FPS", data = 144 },
+            { description = "120 FPS", data = 120 },
+            { description = "90 FPS", data = 90 },
+            { description = "60 FPS", data = 60 },
+        },
+        default = "follow",
+        disabled_value = 60,
         disabled_by = {
             option = "EnableRenderBatch",
             value = false,

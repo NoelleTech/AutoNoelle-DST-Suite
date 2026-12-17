@@ -1,7 +1,9 @@
 #include "registry.h"
 #include "../platform/host.h"
-#if !defined(DST_BATCH_ONLY)
+#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
 #include "fps_unlock/fps_unlock_patch.h"
+#endif
+#if !defined(DST_DISABLE_ANIM_INTERP) && !defined(DST_BATCH_ONLY)
 #include "../platform/sidecar_loader.h"
 #endif
 
@@ -28,21 +30,24 @@ std::chrono::steady_clock::time_point g_last_status_write{};
 
 void SyncNativeStatus(bool force) {
     const char* batch_mode = dst::batch::GetCurrentModeName();
-#if !defined(DST_BATCH_ONLY)
+#if !defined(DST_DISABLE_ANIM_INTERP) && !defined(DST_BATCH_ONLY)
     const dst::sidecar::AnimInterpStatus anim = dst::sidecar::GetAnimInterpStatus();
-    const dst::fps::FpsUnlockStatus fps = dst::fps::GetStatus();
     const bool anim_requested = anim.requested;
     const bool anim_loaded = anim.loaded;
     const bool anim_failed = anim.failed;
     const char* anim_reason = anim.reason;
-    const int fps_limit = fps.limit;
-    const bool fps_active = fps.active;
-    const char* fps_reason = fps.reason;
 #else
     const bool anim_requested = false;
     const bool anim_loaded = false;
     const bool anim_failed = false;
     const char* anim_reason = "disabled";
+#endif
+#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
+    const dst::fps::FpsUnlockStatus fps = dst::fps::GetStatus();
+    const int fps_limit = fps.limit;
+    const bool fps_active = fps.active;
+    const char* fps_reason = fps.reason;
+#else
     const int fps_limit = 60;
     const bool fps_active = false;
     const char* fps_reason = "disabled";
@@ -85,8 +90,10 @@ void SyncNativeStatus(bool force) {
 
 void OnInit() {
     dst::batch::Init();
-#if !defined(DST_BATCH_ONLY)
+#if !defined(DST_DISABLE_ANIM_INTERP) && !defined(DST_BATCH_ONLY)
     dst::sidecar::Init();
+#endif
+#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
     dst::fps::Init();
 #endif
     SyncNativeStatus(true);
@@ -94,8 +101,10 @@ void OnInit() {
 
 void OnEndOfFrame() {
     dst::batch::OnEndOfFrame();
-#if !defined(DST_BATCH_ONLY)
+#if !defined(DST_DISABLE_ANIM_INTERP) && !defined(DST_BATCH_ONLY)
     dst::sidecar::OnEndOfFrame();
+#endif
+#if !defined(DST_DISABLE_FPS_UNLOCK) && !defined(DST_BATCH_ONLY)
     dst::fps::OnEndOfFrame();
 #endif
     const uint64_t frame = ++g_status_frame;

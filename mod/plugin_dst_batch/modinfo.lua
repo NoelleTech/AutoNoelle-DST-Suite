@@ -5,7 +5,7 @@
 
 -- Engine-required / compatibility (DST InitializeModInfo)
 name = "Render Batch"
-description = "Native GL/Vulkan animation batching with hot-switchable modes (V3 / V4 DXT5 / V4 RT)."
+description = "Native GL/Vulkan animation batching + FPS unlock with hot-switchable modes (V3 / V4 DXT5 / V4 RT) and Render FPS Limit."
 author = "AutoNoelle"
 version = "1.0.0"
 api_version = 10
@@ -31,8 +31,8 @@ configuration_options = {
         name = "EnableRenderBatch",
         label = translate({ en = "Enable render batch plugin", zh = "启用渲染合批插件" }),
         hover = translate({
-            en = "Load native GL/Vulkan animation batching plugin (Windows x64, batching only).",
-            zh = "加载原生 GL/Vulkan 动画合批插件（仅 Windows x64，仅合批功能）。",
+            en = "Load native GL/Vulkan animation batching + FPS unlock plugin (Windows x64).",
+            zh = "加载原生 GL/Vulkan 动画合批与帧率解锁插件（仅 Windows x64）。",
         }),
         options = toggle,
         default = true,
@@ -57,6 +57,27 @@ configuration_options = {
         },
         default = "follow",
         disabled_value = "off",
+        disabled_by = disable_by_render_batch_off,
+    },
+    {
+        name = "RenderFpsLimit",
+        label = translate({ en = "Render FPS limit (hot-switch)", zh = "渲染帧率上限（热切换）" }),
+        hover = translate({
+            en = "Unlock 60 FPS cap (sim stays 30 FPS). Choose 'Follow Graphics' to defer to Settings -> Graphics hot-switch. Disable LuaJIT2's built-in Render FPS plugin if using this.",
+            zh = "解除原版 60 帧渲染上限（逻辑仍为 30 FPS）。选“跟随画面设置”则保留「设置 → 画面」热切结果；使用此项时请关闭 LuaJIT2 自带的渲染帧率插件以避免冲突。",
+        }),
+        options = {
+            { description = translate({ en = "Follow Graphics", zh = "跟随画面设置" }), data = "follow" },
+            { description = translate({ en = "Unlimited", zh = "无限制" }), data = 0 },
+            { description = translate({ en = "VSync", zh = "垂直同步" }), data = -1 },
+            { description = "240 FPS", data = 240 },
+            { description = "144 FPS", data = 144 },
+            { description = "120 FPS", data = 120 },
+            { description = "90 FPS", data = 90 },
+            { description = "60 FPS", data = 60 },
+        },
+        default = "follow",
+        disabled_value = 60,
         disabled_by = disable_by_render_batch_off,
     },
 }

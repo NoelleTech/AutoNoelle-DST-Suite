@@ -200,9 +200,10 @@ elseif(WIN32)
 
     # DontStarveLuaJit2 native plugin target (plugin_dst_batch.dll) that attaches via
     # Plugin SDK v1 after plugin_render_angle and auto-detects Vulkan / D3D11 / D3D9.
-    # Built in batch-only mode (anim_interp and fps_unlock disabled; jit2mod owns FPS).
+    # Includes batching + fps_unlock (anim_interp sidecar disabled).
     add_library(dst_jit2_plugin SHARED
         ${CORE_BATCH_SOURCES}
+        patch/fps_unlock/fps_unlock_patch.cpp
         platform/win32/entry_jit2_plugin.cpp
     )
     set_target_properties(dst_jit2_plugin PROPERTIES
@@ -211,14 +212,15 @@ elseif(WIN32)
         SUFFIX ".dll"
     )
     target_compile_definitions(dst_jit2_plugin PRIVATE
-        DST_BATCH_ONLY=1
+        DST_DISABLE_ANIM_INTERP=1
         _CRT_SECURE_NO_WARNINGS
         NOMINMAX
         WIN32_LEAN_AND_MEAN
     )
     if(MSVC)
         set_property(TARGET dst_jit2_plugin PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-        target_compile_options(dst_jit2_plugin PRIVATE /W3 /utf-8)
+        target_compile_options(dst_jit2_plugin PRIVATE /W3 /utf-8 /Zi)
+        target_link_options(dst_jit2_plugin PRIVATE /DEBUG /OPT:REF /OPT:ICF)
     else()
         target_compile_options(dst_jit2_plugin PRIVATE -Wall -Wextra)
         target_link_options(dst_jit2_plugin PRIVATE -static -static-libgcc -static-libstdc++)

@@ -1353,24 +1353,53 @@ static std::mutex g_buf_mutex;
 static std::unordered_map<GLuint, ShadowBuffer*> g_extra_buffers;
 static std::vector<ShadowBuffer*> g_retired_buffers;
 static std::vector<ShadowBuffer*> g_retired_buffers_prev;
+static std::vector<ShadowBuffer*> g_pooled_buffers;
+static constexpr size_t kMaxPooledShadowBuffers = 256;
+static constexpr size_t kMaxPooledShadowBytes = 65536;
 
 static void DrainRetiredBuffers(bool drain_all) {
     std::vector<ShadowBuffer*> to_delete;
     {
         std::lock_guard<std::mutex> lk(g_buf_mutex);
-        to_delete.swap(g_retired_buffers_prev);
+        std::vector<ShadowBuffer*> ready;
+        ready.swap(g_retired_buffers_prev);
         if (drain_all) {
             if (!g_retired_buffers.empty()) {
-                to_delete.insert(to_delete.end(), g_retired_buffers.begin(), g_retired_buffers.end());
+                ready.insert(ready.end(), g_retired_buffers.begin(), g_retired_buffers.end());
                 g_retired_buffers.clear();
             }
+            if (!g_pooled_buffers.empty()) {
+                to_delete.insert(to_delete.end(), g_pooled_buffers.begin(), g_pooled_buffers.end());
+                g_pooled_buffers.clear();
+            }
+            to_delete.insert(to_delete.end(), ready.begin(), ready.end());
         } else {
             g_retired_buffers_prev.swap(g_retired_buffers);
+            for (ShadowBuffer* sb : ready) {
+                if (g_pooled_buffers.size() < kMaxPooledShadowBuffers && sb->data.cap <= kMaxPooledShadowBytes) {
+                    sb->data.sz = 0;
+                    sb->mapped_ptr = nullptr;
+                    sb->mapped_target = 0;
+                    sb->mapped_access = 0;
+                    g_pooled_buffers.push_back(sb);
+                } else {
+                    to_delete.push_back(sb);
+                }
+            }
         }
     }
     for (ShadowBuffer* sb : to_delete) {
         delete sb;
     }
+}
+
+static inline ShadowBuffer* AllocShadowBufferLocked() {
+    if (!g_pooled_buffers.empty()) {
+        ShadowBuffer* sb = g_pooled_buffers.back();
+        g_pooled_buffers.pop_back();
+        return sb;
+    }
+    return new ShadowBuffer();
 }
 
 static ShadowBuffer* GetOrCreateShadowBuffer(GLuint id) {
@@ -1383,14 +1412,14 @@ static ShadowBuffer* GetOrCreateShadowBuffer(GLuint id) {
     if (id < kFastBufSlots) {
         ShadowBuffer* sb = g_buf_table[id].load(std::memory_order_relaxed);
         if (!sb) {
-            sb = new ShadowBuffer();
+            sb = AllocShadowBufferLocked();
             g_buf_table[id].store(sb, std::memory_order_release);
         }
         return sb;
     }
     auto it = g_extra_buffers.find(id);
     if (it == g_extra_buffers.end()) {
-        ShadowBuffer* sb = new ShadowBuffer();
+        ShadowBuffer* sb = AllocShadowBufferLocked();
         g_extra_buffers[id] = sb;
         return sb;
     }
@@ -1427,6 +1456,8 @@ struct VAOState {
     AttribDesc attribs[16];
     GLuint elem_buffer = 0;
     bool elem_synced = false;
+    uint16_t dirty_ptr_mask = 0;
+    uint16_t dirty_en_mask = 0;
 };
 
 struct PackedSM {
@@ -1474,6 +1505,14 @@ struct FrameStats {
     uint64_t suppressed_gl_calls = 0;
     uint64_t batch_cpu_ns = 0;
     uint64_t flush_cpu_ns = 0;
+    uint64_t path_quad_draws = 0;
+    uint64_t path_lin_draws = 0;
+    uint64_t path_idx_draws = 0;
+    uint64_t linear_batches_out = 0;
+    uint64_t unbatched_da = 0;
+    uint64_t unbatched_de = 0;
+    uint64_t buf_data_calls = 0;
+    uint64_t buf_del_calls = 0;
     uint64_t kind_in[5] = {0};
     uint64_t flush_reasons[static_cast<int>(FlushReason::Count)] = {0};
     std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
@@ -1571,6 +1610,7 @@ struct ThreadGLState {
 
     // Batch accumulation
     bool batch_active = false;
+    bool batch_all_linear_tris = true;
     bool profile_this_frame = false;
     ProgramState* batch_ps = nullptr;
     uint64_t batch_key_version = 0;
@@ -1767,6 +1807,45 @@ static inline void EnsureGameArrayBufferOnGL() {
     }
 }
 
+static inline void SyncGameVAOAttribsToGL() {
+    VAOState& vao = CurrentVAO();
+    const uint16_t en_mask = vao.dirty_en_mask;
+    const uint16_t ptr_mask = vao.dirty_ptr_mask;
+    if ((en_mask | ptr_mask) == 0) {
+        return;
+    }
+    vao.dirty_en_mask = 0;
+    vao.dirty_ptr_mask = 0;
+
+    if (en_mask != 0) {
+        for (int k = 0; k < 16; ++k) {
+            if (en_mask & (1u << k)) {
+                const AttribDesc& a = vao.attribs[k];
+                if (a.enabled_known) {
+                    if (a.enabled) real_glEnableVertexAttribArray(static_cast<GLuint>(k));
+                    else real_glDisableVertexAttribArray(static_cast<GLuint>(k));
+                }
+            }
+        }
+    }
+    if (ptr_mask != 0) {
+        for (int k = 0; k < 16; ++k) {
+            if (ptr_mask & (1u << k)) {
+                const AttribDesc& a = vao.attribs[k];
+                if (a.ptr_synced) {
+                    if (!tl.gl_vbo_known || tl.gl_array_buffer != a.vbo) {
+                        real_glBindBuffer(GL_ARRAY_BUFFER, a.vbo);
+                        tl.gl_array_buffer = a.vbo;
+                        tl.gl_vbo_known = true;
+                    }
+                    real_glVertexAttribPointer(
+                        static_cast<GLuint>(k), a.size, a.type, a.normalized, a.stride, a.ptr);
+                }
+            }
+        }
+    }
+}
+
 static inline void RestoreGameVAOIfNeeded() {
     if (tl.gl_batch_vao_bound) {
         tl.gl_batch_vao_bound = false;
@@ -1780,6 +1859,7 @@ static inline void RestoreGameVAOIfNeeded() {
             }
         }
     }
+    SyncGameVAOAttribsToGL();
     EnsureGameArrayBufferOnGL();
 }
 
@@ -1883,18 +1963,20 @@ static void FlushBatch(FlushReason reason) {
 
     const size_t n_verts = tl.verts_count;
     const size_t n_idx = tl.indices_count;
+    const bool all_linear = tl.batch_all_linear_tris;
     const int n_tex = tl.batch_tex_count;
     const int n_mat = tl.batch_mat_count;
     ProgramState* ps = tl.batch_ps;
 
     tl.batch_active = false;
+    tl.batch_all_linear_tris = true;
     tl.batch_tex_count = 0;
     tl.batch_mat_count = 0;
     tl.last_mat_version = 0;
     tl.last_mat_slot = -1;
     tl.stats.flush_reasons[static_cast<int>(reason)]++;
 
-    if (n_verts == 0 || n_idx == 0 || !ps || ps->batch_prog == 0) {
+    if (n_verts == 0 || (!all_linear && n_idx == 0) || !ps || ps->batch_prog == 0) {
         tl.verts_count = 0;
         tl.indices_count = 0;
         RestoreGameVAOIfNeeded();
@@ -1943,20 +2025,22 @@ static void FlushBatch(FlushReason reason) {
 
     const size_t vbytes = n_verts * sizeof(BatchVertex);
     const size_t elem_bytes = tl.use_uint32_indices ? sizeof(uint32_t) : sizeof(uint16_t);
-    const size_t ibytes = n_idx * elem_bytes;
+    const size_t ibytes = all_linear ? 0u : (n_idx * elem_bytes);
     const void* idx_upload_ptr = nullptr;
-    if (tl.use_uint32_indices) {
-        idx_upload_ptr = tl.indices.data();
-    } else {
-        if (tl.indices16_fallback.size() < n_idx) {
-            tl.indices16_fallback.resize(tl.max_batch_indices);
+    if (!all_linear) {
+        if (tl.use_uint32_indices) {
+            idx_upload_ptr = tl.indices.data();
+        } else {
+            if (tl.indices16_fallback.size() < n_idx) {
+                tl.indices16_fallback.resize(tl.max_batch_indices);
+            }
+            const uint32_t* src32 = tl.indices.data();
+            uint16_t* dst16 = tl.indices16_fallback.data();
+            for (size_t i = 0; i < n_idx; ++i) {
+                dst16[i] = static_cast<uint16_t>(src32[i]);
+            }
+            idx_upload_ptr = dst16;
         }
-        const uint32_t* src32 = tl.indices.data();
-        uint16_t* dst16 = tl.indices16_fallback.data();
-        for (size_t i = 0; i < n_idx; ++i) {
-            dst16[i] = static_cast<uint16_t>(src32[i]);
-        }
-        idx_upload_ptr = dst16;
     }
 
     if (!tl.gl_vbo_known || tl.gl_array_buffer != tl.batch_vbo) {
@@ -1964,7 +2048,7 @@ static void FlushBatch(FlushReason reason) {
         tl.gl_array_buffer = tl.batch_vbo;
         tl.gl_vbo_known = true;
     }
-    if (tl.batch_vao == 0 || !was_batch_vao_bound) {
+    if (!all_linear && (tl.batch_vao == 0 || !was_batch_vao_bound)) {
         real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
     }
 
@@ -1978,17 +2062,21 @@ static void FlushBatch(FlushReason reason) {
         }
         real_glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(vbytes), tl.verts.data());
 
-        if (ibytes > tl.batch_ibo_cap) {
-            const size_t new_cap = std::min(
-                tl.max_batch_indices * elem_bytes,
-                std::max(ibytes, std::max<size_t>(tl.batch_ibo_cap * 2u, 64u * 1024u)));
-            real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(new_cap), nullptr, GL_DYNAMIC_DRAW);
-            tl.batch_ibo_cap = new_cap;
+        if (!all_linear) {
+            if (ibytes > tl.batch_ibo_cap) {
+                const size_t new_cap = std::min(
+                    tl.max_batch_indices * elem_bytes,
+                    std::max(ibytes, std::max<size_t>(tl.batch_ibo_cap * 2u, 64u * 1024u)));
+                real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(new_cap), nullptr, GL_DYNAMIC_DRAW);
+                tl.batch_ibo_cap = new_cap;
+            }
+            real_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(ibytes), idx_upload_ptr);
         }
-        real_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(ibytes), idx_upload_ptr);
     } else {
         real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vbytes), tl.verts.data(), GL_STREAM_DRAW);
-        real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(ibytes), idx_upload_ptr, GL_STREAM_DRAW);
+        if (!all_linear) {
+            real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(ibytes), idx_upload_ptr, GL_STREAM_DRAW);
+        }
     }
 
     if (!tl.gl_prog_synced || tl.gl_program != ps->batch_prog) {
@@ -2154,7 +2242,11 @@ static void FlushBatch(FlushReason reason) {
 
     const GLenum draw_idx_type = tl.use_uint32_indices ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
     if (tl.batch_vao != 0) {
-        real_glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), draw_idx_type, nullptr);
+        if (all_linear) {
+            real_glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(n_verts));
+        } else {
+            real_glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), draw_idx_type, nullptr);
+        }
     } else {
         real_glEnableVertexAttribArray(0);
         real_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(0));
@@ -2162,10 +2254,17 @@ static void FlushBatch(FlushReason reason) {
         real_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(sizeof(float) * 3));
         real_glEnableVertexAttribArray(2);
         real_glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(BatchVertex), reinterpret_cast<const void*>(sizeof(float) * 5));
-        real_glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), draw_idx_type, nullptr);
+        if (all_linear) {
+            real_glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(n_verts));
+        } else {
+            real_glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(n_idx), draw_idx_type, nullptr);
+        }
     }
 
     tl.stats.pig_batches_out++;
+    if (all_linear) {
+        tl.stats.linear_batches_out++;
+    }
     tl.stats.pig_verts_out += n_verts;
 
     for (int r = num_tex_restores - 1; r >= 0; --r) {
@@ -2576,6 +2675,210 @@ static void PackIndexed16NonSkinned(
     draw_atlas_misses = misses;
 }
 
+static inline void MaterializeLinearIndices(uint32_t* i_base, size_t n_verts) {
+    for (size_t i = 0; i < n_verts; ++i) {
+        i_base[i] = static_cast<uint32_t>(i);
+    }
+}
+
+template <bool UseAtlas>
+static void PackLinearNonSkinned(
+    GLint first, GLsizei count,
+    const uint8_t* raw_verts_base, size_t vbo_avail_bytes, size_t stride,
+    const float* mw, bool triple, bool use_multi_tex, int max_slots, BatchMode bmode, uint8_t out_m_u8,
+    const GLuint draw_tex[3], const DrawAtlasSlot atlas_slots[3],
+    int local_slot[3], int local_atlas_slot[3], bool noted_os[3],
+    BatchVertex* dst_v,
+    uint64_t& draw_atlas_hits, uint64_t& draw_atlas_misses, bool& tex_overflow) {
+
+#if DST_BATCH_SSE2
+    const __m128 col0 = _mm_setr_ps(mw[0], mw[1], mw[2], 0.0f);
+    const __m128 col1 = _mm_setr_ps(mw[4], mw[5], mw[6], 0.0f);
+    const __m128 col3 = _mm_setr_ps(mw[12], mw[13], mw[14], 0.0f);
+#else
+    const float mw0 = mw[0], mw1 = mw[1], mw2 = mw[2];
+    const float mw4 = mw[4], mw5 = mw[5], mw6 = mw[6];
+    const float mw12 = mw[12], mw13 = mw[13], mw14 = mw[14];
+#endif
+
+    const size_t last_byte_end =
+        (static_cast<size_t>(first) + static_cast<size_t>(count - 1)) * stride + 16u;
+    const bool all_in_bounds = (last_byte_end <= vbo_avail_bytes);
+    const bool fast_stride16 = (stride == 16u && all_in_bounds);
+
+    uint64_t hits = draw_atlas_hits;
+    uint64_t misses = draw_atlas_misses;
+
+#if DST_BATCH_SSE2
+    if (!UseAtlas && use_multi_tex && fast_stride16) {
+        const uint8_t* src_ptr = raw_verts_base + (static_cast<size_t>(first) << 4);
+        int os0_slot = local_slot[0];
+        PackedSM sm0{static_cast<uint8_t>(os0_slot >= 0 ? os0_slot : 0), out_m_u8, 0, 0};
+
+        GLsizei i = 0;
+        for (; i + 4 <= count; i += 4) {
+            const float* fptr = reinterpret_cast<const float*>(src_ptr);
+            const float u0 = fptr[2];
+            const float u1 = fptr[6];
+            const float u2 = fptr[10];
+            const float u3 = fptr[14];
+
+            if (u0 >= 0.0f && u0 < 2.0f && u1 >= 0.0f && u1 < 2.0f &&
+                u2 >= 0.0f && u2 < 2.0f && u3 >= 0.0f && u3 < 2.0f) {
+                if (os0_slot < 0) {
+                    os0_slot = ResolveTexSlot(draw_tex, 0, max_slots, local_slot, tex_overflow);
+                    if (tex_overflow) break;
+                    sm0 = PackedSM{static_cast<uint8_t>(os0_slot), out_m_u8, 0, 0};
+                }
+                const __m128 v0 = _mm_loadu_ps(fptr + 0);
+                const __m128 v1 = _mm_loadu_ps(fptr + 4);
+                const __m128 v2 = _mm_loadu_ps(fptr + 8);
+                const __m128 v3 = _mm_loadu_ps(fptr + 12);
+
+                const __m128 w0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(col0, _mm_shuffle_ps(v0, v0, 0x00)),
+                                                        _mm_mul_ps(col1, _mm_shuffle_ps(v0, v0, 0x55))), col3);
+                const __m128 w1 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(col0, _mm_shuffle_ps(v1, v1, 0x00)),
+                                                        _mm_mul_ps(col1, _mm_shuffle_ps(v1, v1, 0x55))), col3);
+                const __m128 w2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(col0, _mm_shuffle_ps(v2, v2, 0x00)),
+                                                        _mm_mul_ps(col1, _mm_shuffle_ps(v2, v2, 0x55))), col3);
+                const __m128 w3 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(col0, _mm_shuffle_ps(v3, v3, 0x00)),
+                                                        _mm_mul_ps(col1, _mm_shuffle_ps(v3, v3, 0x55))), col3);
+
+                _mm_storeu_ps(&dst_v[i + 0].wx, w0);
+                _mm_storel_pi(reinterpret_cast<__m64*>(&dst_v[i + 0].u), _mm_movehl_ps(v0, v0));
+                dst_v[i + 0].sm = sm0;
+
+                _mm_storeu_ps(&dst_v[i + 1].wx, w1);
+                _mm_storel_pi(reinterpret_cast<__m64*>(&dst_v[i + 1].u), _mm_movehl_ps(v1, v1));
+                dst_v[i + 1].sm = sm0;
+
+                _mm_storeu_ps(&dst_v[i + 2].wx, w2);
+                _mm_storel_pi(reinterpret_cast<__m64*>(&dst_v[i + 2].u), _mm_movehl_ps(v2, v2));
+                dst_v[i + 2].sm = sm0;
+
+                _mm_storeu_ps(&dst_v[i + 3].wx, w3);
+                _mm_storel_pi(reinterpret_cast<__m64*>(&dst_v[i + 3].u), _mm_movehl_ps(v3, v3));
+                dst_v[i + 3].sm = sm0;
+
+                src_ptr += 64;
+                continue;
+            }
+
+            // Mixed sampler_idx among the 4 vertices
+            for (int k = 0; k < 4; ++k) {
+                const float* vp = fptr + k * 4;
+                const __m128 vk = _mm_loadu_ps(vp);
+                const float raw_u = vp[2];
+                const float v = vp[3];
+                const float sampler_idx = FastSamplerIdx(raw_u);
+                const float u = raw_u - 2.0f * sampler_idx;
+                const int os = (sampler_idx < 0.5f) ? 0
+                                                    : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
+                const int s_idx = ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow);
+                if (tex_overflow) break;
+                if (os == 0 && os0_slot < 0) {
+                    os0_slot = s_idx;
+                    sm0 = PackedSM{static_cast<uint8_t>(os0_slot), out_m_u8, 0, 0};
+                }
+                const __m128 wk = _mm_add_ps(_mm_add_ps(_mm_mul_ps(col0, _mm_shuffle_ps(vk, vk, 0x00)),
+                                                        _mm_mul_ps(col1, _mm_shuffle_ps(vk, vk, 0x55))), col3);
+                BatchVertex& out_v = dst_v[i + k];
+                _mm_storeu_ps(&out_v.wx, wk);
+                out_v.u = u;
+                out_v.v = v;
+                out_v.sm = PackedSM{static_cast<uint8_t>(s_idx), out_m_u8, 0, 0};
+            }
+            if (tex_overflow) break;
+            src_ptr += 64;
+        }
+
+        if (!tex_overflow) {
+            for (; i < count; ++i) {
+                const float* vp = reinterpret_cast<const float*>(src_ptr);
+                const __m128 vk = _mm_loadu_ps(vp);
+                const float raw_u = vp[2];
+                const float v = vp[3];
+                const float sampler_idx = FastSamplerIdx(raw_u);
+                const float u = raw_u - 2.0f * sampler_idx;
+                const int os = (sampler_idx < 0.5f) ? 0
+                                                    : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
+                const int s_idx = ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow);
+                if (tex_overflow) break;
+                const __m128 wk = _mm_add_ps(_mm_add_ps(_mm_mul_ps(col0, _mm_shuffle_ps(vk, vk, 0x00)),
+                                                        _mm_mul_ps(col1, _mm_shuffle_ps(vk, vk, 0x55))), col3);
+                BatchVertex& out_v = dst_v[i];
+                _mm_storeu_ps(&out_v.wx, wk);
+                out_v.u = u;
+                out_v.v = v;
+                out_v.sm = PackedSM{static_cast<uint8_t>(s_idx), out_m_u8, 0, 0};
+                src_ptr += 16;
+            }
+        }
+        draw_atlas_hits = hits;
+        draw_atlas_misses = misses;
+        return;
+    }
+#endif
+
+    for (GLsizei i = 0; i < count; ++i) {
+        const uint32_t src_v = static_cast<uint32_t>(first + i);
+        const size_t byte_off = static_cast<size_t>(src_v) * stride;
+#if DST_BATCH_SSE2
+        __m128 xyuv;
+        if (all_in_bounds || byte_off + 16u <= vbo_avail_bytes) {
+            xyuv = _mm_loadu_ps(reinterpret_cast<const float*>(raw_verts_base + byte_off));
+        } else {
+            xyuv = _mm_setzero_ps();
+        }
+        alignas(16) float uv_tmp[4];
+        _mm_store_ps(uv_tmp, xyuv);
+        const float raw_u = uv_tmp[2];
+        float v = uv_tmp[3];
+#else
+        float xyuv[4] = {0, 0, 0, 0};
+        if (all_in_bounds || byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
+            memcpy(xyuv, raw_verts_base + byte_off, sizeof(xyuv));
+        }
+        const float px = xyuv[0];
+        const float py = xyuv[1];
+        const float raw_u = xyuv[2];
+        float v = xyuv[3];
+#endif
+        const float sampler_idx = FastSamplerIdx(raw_u);
+        float u = raw_u - 2.0f * sampler_idx;
+        uint8_t out_s = static_cast<uint8_t>(sampler_idx >= 0.0f ? sampler_idx : 0.0f);
+        uint8_t out_layer = 0;
+        if (use_multi_tex) {
+            const int os = (sampler_idx < 0.5f) ? 0
+                                                : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
+            out_s = ResolveTexAndUVT<UseAtlas>(
+                draw_tex, atlas_slots, bmode, os, max_slots,
+                local_slot, local_atlas_slot, noted_os, u, v, out_layer,
+                hits, misses, tex_overflow);
+            if (tex_overflow) break;
+        }
+#if DST_BATCH_SSE2
+        const __m128 wpos = _mm_add_ps(_mm_add_ps(_mm_mul_ps(col0, _mm_shuffle_ps(xyuv, xyuv, 0x00)),
+                                                  _mm_mul_ps(col1, _mm_shuffle_ps(xyuv, xyuv, 0x55))), col3);
+        BatchVertex& out_v = dst_v[i];
+        _mm_storeu_ps(&out_v.wx, wpos);
+        out_v.u = u;
+        out_v.v = v;
+        out_v.sm = PackedSM{out_s, out_m_u8, out_layer, 0};
+#else
+        dst_v[i] = BatchVertex{
+            mw0 * px + mw4 * py + mw12,
+            mw1 * px + mw5 * py + mw13,
+            mw2 * px + mw6 * py + mw14,
+            u, v, PackedSM{out_s, out_m_u8, out_layer, 0}
+        };
+#endif
+    }
+
+    draw_atlas_hits = hits;
+    draw_atlas_misses = misses;
+}
+
 static inline bool TryDecodeIndexedQuad16(const uint8_t* raw_idx, uint32_t out_sv[4], uint32_t out_qi[6]) {
     uint16_t s6[6];
     std::memcpy(s6, raw_idx, 12);
@@ -2915,6 +3218,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!tl.batch_active) {
             tl.batch_active = true;
+            tl.batch_all_linear_tris = true;
             tl.batch_ps = ps;
             if (!key_unchanged) {
                 tl.batch_key = key;
@@ -2931,6 +3235,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
 
         const size_t saved_verts = tl.verts_count;
         const size_t saved_indices = tl.indices_count;
+        const bool saved_all_linear = tl.batch_all_linear_tris;
         const int saved_tex_count = tl.batch_tex_count;
         const int saved_mat_count = tl.batch_mat_count;
         const int saved_last_mat_slot = tl.last_mat_slot;
@@ -2976,6 +3281,10 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         bool tex_overflow = false;
 
         if (is_fast_quad) {
+            if (tl.batch_all_linear_tris) {
+                if (saved_verts > 0) MaterializeLinearIndices(i_base, saved_verts);
+                tl.batch_all_linear_tris = false;
+            }
             // Fast-Path 1: 4-vertex non-skinned Quad (both GL_TRIANGLE_STRIP count=4 and indexed GL_TRIANGLES count=6)
             const float* mw = ps->matrix_w;
             const float mw0 = mw[0], mw1 = mw[1], mw2 = mw[2];
@@ -3157,45 +3466,18 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
             // Fast-Path 2: Non-indexed linear vertices (no remap needed)
             BatchVertex* dst_v = v_base + saved_verts;
             if (!is_skinned) {
-                const float* mw = ps->matrix_w;
-                const float mw0 = mw[0], mw1 = mw[1], mw2 = mw[2];
-                const float mw4 = mw[4], mw5 = mw[5], mw6 = mw[6];
-                const float mw12 = mw[12], mw13 = mw[13], mw14 = mw[14];
-                const size_t last_byte_end =
-                    (static_cast<size_t>(first) + static_cast<size_t>(count - 1)) * stride + 16u;
-                const bool all_in_bounds = (last_byte_end <= vbo_avail_bytes);
-                for (GLsizei i = 0; i < count; ++i) {
-                    const uint32_t src_v = static_cast<uint32_t>(first + i);
-                    const size_t byte_off = static_cast<size_t>(src_v) * stride;
-                    float xyuv[4] = {0, 0, 0, 0};
-                    if (all_in_bounds || byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
-                        memcpy(xyuv, raw_verts_base + byte_off, sizeof(xyuv));
-                    }
-                    const float px = xyuv[0];
-                    const float py = xyuv[1];
-                    const float raw_u = xyuv[2];
-                    const float raw_v = xyuv[3];
-
-                    const float sampler_idx = FastSamplerIdx(raw_u);
-                    float u = raw_u - 2.0f * sampler_idx;
-                    float v = raw_v;
-                    uint8_t out_s = static_cast<uint8_t>(sampler_idx >= 0.0f ? sampler_idx : 0.0f);
-                    uint8_t out_layer = 0;
-                    if (use_multi_tex) {
-                        const int os = (sampler_idx < 0.5f) ? 0
-                                                            : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-                        out_s = ResolveTexAndUV(
-                            draw_tex, atlas_slots, use_atlas, bmode, os, max_slots,
-                            local_slot, local_atlas_slot, noted_os, u, v, out_layer,
-                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
-                        if (tex_overflow) break;
-                    }
-                    dst_v[i] = BatchVertex{
-                        mw0 * px + mw4 * py + mw12,
-                        mw1 * px + mw5 * py + mw13,
-                        mw2 * px + mw6 * py + mw14,
-                        u, v, PackedSM{out_s, out_m_u8, out_layer, 0}
-                    };
+                if (use_atlas) {
+                    PackLinearNonSkinned<true>(
+                        first, count, raw_verts_base, vbo_avail_bytes, stride,
+                        ps->matrix_w, triple, use_multi_tex, max_slots, bmode, out_m_u8,
+                        draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
+                        dst_v, draw_atlas_hits, draw_atlas_misses, tex_overflow);
+                } else {
+                    PackLinearNonSkinned<false>(
+                        first, count, raw_verts_base, vbo_avail_bytes, stride,
+                        ps->matrix_w, triple, use_multi_tex, max_slots, bmode, out_m_u8,
+                        draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
+                        dst_v, draw_atlas_hits, draw_atlas_misses, tex_overflow);
                 }
             } else {
                 const float* xf = ps->fastanim_xform;
@@ -3251,13 +3533,21 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
             }
 
             if (!tex_overflow) {
-                const uint32_t b = static_cast<uint32_t>(saved_verts);
-                uint32_t* dst_i = i_base + saved_indices;
                 if (mode == GL_TRIANGLES) {
-                    for (GLsizei i = 0; i < count; ++i) {
-                        dst_i[i] = b + static_cast<uint32_t>(i);
+                    if (!tl.batch_all_linear_tris) {
+                        const uint32_t b = static_cast<uint32_t>(saved_verts);
+                        uint32_t* dst_i = i_base + saved_indices;
+                        for (GLsizei i = 0; i < count; ++i) {
+                            dst_i[i] = b + static_cast<uint32_t>(i);
+                        }
                     }
                 } else {
+                    if (tl.batch_all_linear_tris) {
+                        if (saved_verts > 0) MaterializeLinearIndices(i_base, saved_verts);
+                        tl.batch_all_linear_tris = false;
+                    }
+                    const uint32_t b = static_cast<uint32_t>(saved_verts);
+                    uint32_t* dst_i = i_base + saved_indices;
                     size_t oi = 0;
                     for (GLsizei i = 0; i + 2 < count; ++i) {
                         const uint32_t i0 = b + static_cast<uint32_t>(i);
@@ -3278,6 +3568,10 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                 tl.indices_count = saved_indices + out_tri_indices;
             }
         } else {
+            if (tl.batch_all_linear_tris) {
+                if (saved_verts > 0) MaterializeLinearIndices(i_base, saved_verts);
+                tl.batch_all_linear_tris = false;
+            }
             // General indexed path with generation-stamped vertex dedup & raw pointer writes
             if (++tl.remap_gen == 0) {
                 std::fill(tl.remap.begin(), tl.remap.end(), RemapSlot{0, 0});
@@ -3470,6 +3764,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         if (tex_overflow) {
             tl.verts_count = saved_verts;
             tl.indices_count = saved_indices;
+            tl.batch_all_linear_tris = saved_all_linear;
             tl.batch_tex_count = saved_tex_count;
             tl.batch_mat_count = saved_mat_count;
             tl.last_mat_slot = saved_last_mat_slot;
@@ -3479,6 +3774,9 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         }
 
         tl.stats.batched_draws_in++;
+        if (is_fast_quad) tl.stats.path_quad_draws++;
+        else if (!is_indexed) tl.stats.path_lin_draws++;
+        else tl.stats.path_idx_draws++;
         tl.stats.atlas_hits += draw_atlas_hits;
         tl.stats.atlas_misses += draw_atlas_misses;
         break;
@@ -3680,6 +3978,14 @@ void OnEndOfFrame() {
                 tl.stats.suppressed_gl_calls = 0;
                 tl.stats.batch_cpu_ns = 0;
                 tl.stats.flush_cpu_ns = 0;
+                tl.stats.path_quad_draws = 0;
+                tl.stats.path_lin_draws = 0;
+                tl.stats.path_idx_draws = 0;
+                tl.stats.linear_batches_out = 0;
+                tl.stats.unbatched_da = 0;
+                tl.stats.unbatched_de = 0;
+                tl.stats.buf_data_calls = 0;
+                tl.stats.buf_del_calls = 0;
                 memset(tl.stats.kind_in, 0, sizeof(tl.stats.kind_in));
                 memset(tl.stats.flush_reasons, 0, sizeof(tl.stats.flush_reasons));
                 tl.stats.window_start = now;
@@ -3732,8 +4038,9 @@ void OnEndOfFrame() {
         }
 
         LogMsg("[DSTBatch] mode=%s | FPS=%.1f | total_draws/f=%.1f | anim_in/f=%.1f "
-               "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f%s | "
+               "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f (lin_b=%.0f) | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f%s | "
                "suppressed_gl/f=%.1f | batch_cpu_ms/f=%.3f | flush_ms/f=%.3f | avg_verts=%.1f | "
+               "paths(q=%.0f,lin=%.0f,idx=%.0f,unb_da=%.0f,unb_de=%.0f) | buf(data=%.0f,del=%.0f) | "
                "flushes(prog=%.0f,tex=%.0f,pv=%.0f,col=%.0f,par=%.0f,cap=%.0f,st=%.0f,oth=%.0f,eof=%.0f)",
                ModeName(cur_mode),
                fps,
@@ -3745,6 +4052,7 @@ void OnEndOfFrame() {
                tl.stats.kind_in[4] / f,
                tl.stats.batched_draws_in / f,
                tl.stats.pig_batches_out / f,
+               tl.stats.linear_batches_out / f,
                saved / f,
                avg_tex,
                avg_mat,
@@ -3753,6 +4061,13 @@ void OnEndOfFrame() {
                (total_cpu_ns / 1000000.0) / pf,
                (tl.stats.flush_cpu_ns / 1000000.0) / pf,
                avg_v,
+               tl.stats.path_quad_draws / f,
+               tl.stats.path_lin_draws / f,
+               tl.stats.path_idx_draws / f,
+               tl.stats.unbatched_da / f,
+               tl.stats.unbatched_de / f,
+               tl.stats.buf_data_calls / f,
+               tl.stats.buf_del_calls / f,
                fr[0] / f, fr[1] / f, fr[2] / f, fr[3] / f, fr[4] / f,
                fr[5] / f, fr[6] / f, fr[7] / f, fr[8] / f);
 
@@ -3771,6 +4086,14 @@ void OnEndOfFrame() {
         tl.stats.suppressed_gl_calls = 0;
         tl.stats.batch_cpu_ns = 0;
         tl.stats.flush_cpu_ns = 0;
+        tl.stats.path_quad_draws = 0;
+        tl.stats.path_lin_draws = 0;
+        tl.stats.path_idx_draws = 0;
+        tl.stats.linear_batches_out = 0;
+        tl.stats.unbatched_da = 0;
+        tl.stats.unbatched_de = 0;
+        tl.stats.buf_data_calls = 0;
+        tl.stats.buf_del_calls = 0;
         memset(tl.stats.kind_in, 0, sizeof(tl.stats.kind_in));
         memset(tl.stats.flush_reasons, 0, sizeof(tl.stats.flush_reasons));
         tl.stats.window_start = now;
@@ -4307,15 +4630,11 @@ void DST_GL_APIENTRY Hook_glBindBuffer(GLenum target, GLuint buffer) {
             tl.stats.suppressed_gl_calls++;
             return;
         }
+        // Always defer GL_ARRAY_BUFFER binding until EnsureGameArrayBufferOnGL() or SyncGameVAOAttribsToGL().
+        // Batched anim draws read from ShadowBuffer on CPU and bind batch_vbo in FlushBatch.
         tl.bound_vbo = buffer;
         tl.vbo_synced = true;
-        if (!tl.gl_vbo_known || tl.gl_array_buffer != buffer) {
-            real_glBindBuffer(GL_ARRAY_BUFFER, buffer);
-            tl.gl_array_buffer = buffer;
-            tl.gl_vbo_known = true;
-        } else {
-            tl.stats.suppressed_gl_calls++;
-        }
+        tl.stats.suppressed_gl_calls++;
         return;
     } else if (target == GL_ELEMENT_ARRAY_BUFFER) {
         if (tl.bound_vao == 0) {
@@ -4347,6 +4666,7 @@ void DST_GL_APIENTRY Hook_glBindBuffer(GLenum target, GLuint buffer) {
 
 void DST_GL_APIENTRY Hook_glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage) {
     dst::host::EnsureInitFast();
+    tl.stats.buf_data_calls++;
     if (target == GL_ARRAY_BUFFER) {
         EnsureGameArrayBufferOnGL();
     } else if (target == GL_ELEMENT_ARRAY_BUFFER && tl.gl_batch_vao_bound) {
@@ -4421,7 +4741,8 @@ GLboolean DST_GL_APIENTRY Hook_glUnmapBuffer(GLenum target) {
 
 void DST_GL_APIENTRY Hook_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     dst::host::EnsureInitFast();
-    FlushBatch(FlushReason::StateChange);
+    tl.stats.buf_del_calls++;
+    // No FlushBatch needed: already-batched vertices live in tl.verts and flush via tl.batch_vbo/ibo.
     if (buffers && n > 0) {
         std::lock_guard<std::mutex> lk(g_buf_mutex);
         for (GLsizei i = 0; i < n; ++i) {
@@ -4448,12 +4769,15 @@ void DST_GL_APIENTRY Hook_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
                     if (vs.attribs[k].vbo == id) {
                         vs.attribs[k].vbo = 0;
                         vs.attribs[k].ptr_synced = false;
+                        vs.dirty_ptr_mask &= static_cast<uint16_t>(~(1u << k));
                     }
                 }
             };
             invalidate_vao(tl.vao0);
-            for (auto& kv : tl.vaos) {
-                invalidate_vao(kv.second);
+            if (!tl.vaos.empty()) {
+                for (auto& kv : tl.vaos) {
+                    invalidate_vao(kv.second);
+                }
             }
         }
     }
@@ -4467,6 +4791,10 @@ void DST_GL_APIENTRY Hook_glBindVertexArray(GLuint array) {
         return;
     }
     FlushBatch(FlushReason::StateChange);
+    // Flush any deferred attrib changes belonging to the outgoing VAO before switching.
+    if (CurrentVAO().dirty_ptr_mask != 0 || CurrentVAO().dirty_en_mask != 0) {
+        RestoreGameVAOIfNeeded();
+    }
     tl.gl_batch_vao_bound = false;
     tl.bound_vao = array;
     tl.vao_synced = true;
@@ -4476,7 +4804,8 @@ void DST_GL_APIENTRY Hook_glBindVertexArray(GLuint array) {
 void DST_GL_APIENTRY Hook_glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid* pointer) {
     dst::host::EnsureInitFast();
     if (index < 16) {
-        AttribDesc& a = CurrentVAO().attribs[index];
+        VAOState& vao = CurrentVAO();
+        AttribDesc& a = vao.attribs[index];
         if (a.ptr_synced && a.size == size && a.type == type &&
             a.normalized == normalized && a.stride == stride &&
             a.ptr == pointer && a.vbo == tl.bound_vbo) {
@@ -4490,6 +4819,16 @@ void DST_GL_APIENTRY Hook_glVertexAttribPointer(GLuint index, GLint size, GLenum
         a.ptr = pointer;
         a.vbo = tl.bound_vbo;
         a.ptr_synced = true;
+
+        const bool defer_attrib =
+            tl.batch_active || tl.gl_batch_vao_bound ||
+            (tl.bound_ps && tl.bound_ps->kind != ShaderKind::Unknown);
+        if (defer_attrib) {
+            vao.dirty_ptr_mask |= static_cast<uint16_t>(1u << index);
+            tl.stats.suppressed_gl_calls++;
+            return;
+        }
+        vao.dirty_ptr_mask &= static_cast<uint16_t>(~(1u << index));
     }
     RestoreGameVAOIfNeeded();
     real_glVertexAttribPointer(index, size, type, normalized, stride, pointer);
@@ -4498,13 +4837,24 @@ void DST_GL_APIENTRY Hook_glVertexAttribPointer(GLuint index, GLint size, GLenum
 void DST_GL_APIENTRY Hook_glEnableVertexAttribArray(GLuint index) {
     dst::host::EnsureInitFast();
     if (index < 16) {
-        AttribDesc& a = CurrentVAO().attribs[index];
+        VAOState& vao = CurrentVAO();
+        AttribDesc& a = vao.attribs[index];
         if (a.enabled_known && a.enabled) {
             tl.stats.suppressed_gl_calls++;
             return;
         }
         a.enabled = true;
         a.enabled_known = true;
+
+        const bool defer_attrib =
+            tl.batch_active || tl.gl_batch_vao_bound ||
+            (tl.bound_ps && tl.bound_ps->kind != ShaderKind::Unknown);
+        if (defer_attrib) {
+            vao.dirty_en_mask |= static_cast<uint16_t>(1u << index);
+            tl.stats.suppressed_gl_calls++;
+            return;
+        }
+        vao.dirty_en_mask &= static_cast<uint16_t>(~(1u << index));
     }
     RestoreGameVAOIfNeeded();
     real_glEnableVertexAttribArray(index);
@@ -4513,13 +4863,24 @@ void DST_GL_APIENTRY Hook_glEnableVertexAttribArray(GLuint index) {
 void DST_GL_APIENTRY Hook_glDisableVertexAttribArray(GLuint index) {
     dst::host::EnsureInitFast();
     if (index < 16) {
-        AttribDesc& a = CurrentVAO().attribs[index];
+        VAOState& vao = CurrentVAO();
+        AttribDesc& a = vao.attribs[index];
         if (a.enabled_known && !a.enabled) {
             tl.stats.suppressed_gl_calls++;
             return;
         }
         a.enabled = false;
         a.enabled_known = true;
+
+        const bool defer_attrib =
+            tl.batch_active || tl.gl_batch_vao_bound ||
+            (tl.bound_ps && tl.bound_ps->kind != ShaderKind::Unknown);
+        if (defer_attrib) {
+            vao.dirty_en_mask |= static_cast<uint16_t>(1u << index);
+            tl.stats.suppressed_gl_calls++;
+            return;
+        }
+        vao.dirty_en_mask &= static_cast<uint16_t>(~(1u << index));
     }
     RestoreGameVAOIfNeeded();
     real_glDisableVertexAttribArray(index);
@@ -4786,6 +5147,7 @@ void DST_GL_APIENTRY Hook_glFlush(void) {
 void DST_GL_APIENTRY Hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {
     dst::host::EnsureInitFast();
     if (!TryBatchDraw(true, mode, 0, count, type, indices)) {
+        tl.stats.unbatched_de++;
         real_glDrawElements(mode, count, type, indices);
     }
 }
@@ -4793,6 +5155,7 @@ void DST_GL_APIENTRY Hook_glDrawElements(GLenum mode, GLsizei count, GLenum type
 void DST_GL_APIENTRY Hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     dst::host::EnsureInitFast();
     if (!TryBatchDraw(false, mode, first, count, 0, nullptr)) {
+        tl.stats.unbatched_da++;
         real_glDrawArrays(mode, first, count);
     }
 }

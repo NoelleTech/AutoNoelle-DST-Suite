@@ -283,9 +283,20 @@ void ApplyWin64FpsLimit(int fps_limit, bool force_subobj) {
             game, cur_ft, *fps_ptr);
     }
 
-    const float desired_ft = (fps_limit <= 0) ? 0.0f : (1.0f / static_cast<float>(fps_limit));
+    // cGame::m_frame_time (+0x1D0) is read by Entity::EnableMovementPrediction as
+    // (int)(ft * 1000.0f) and used as the integer divisor in HistoryBuffer (2100 / tick_ms).
+    // Setting ft = 0.0f (or < 0.001f, i.e. > 1000 FPS) causes STATUS_INTEGER_DIVIDE_BY_ZERO
+    // on networked / multi-shard worlds with movement prediction enabled.
+    // Clamp effective target FPS to 500 FPS (ft >= 0.002f -> tick_ms >= 2) for both
+    // VSync / Unlimited and explicit caps above 500.
+    constexpr float kMaxSafeTargetFps = 500.0f;
+    const float effective_fps =
+        (fps_limit <= 0 || fps_limit > static_cast<int>(kMaxSafeTargetFps))
+            ? kMaxSafeTargetFps
+            : static_cast<float>(fps_limit);
+    const float desired_ft = 1.0f / effective_fps;
     // Sub-object vfunc_58 computes (1.0f / targetFPS), so NEVER pass 0.0f (division by zero -> +inf hang).
-    const float desired_fps = (fps_limit <= 0) ? 10000.0f : static_cast<float>(fps_limit);
+    const float desired_fps = effective_fps;
 
     const bool ft_changed = std::fabs(cur_ft - desired_ft) > 1e-6f;
     const bool limit_changed = (fps_limit != g_last_applied_fps);
@@ -309,13 +320,17 @@ void ApplyWin64FpsLimit(int fps_limit, bool force_subobj) {
         if (limit_changed) {
             g_last_applied_fps = fps_limit;
             if (fps_limit == dst::config::kFpsLimitVsync) {
-                dst::host::LogMsg("FPS_UNLOCK: applied limit=vsync (ft=0.0, swap_interval=1)");
+                dst::host::LogMsg(
+                    "FPS_UNLOCK: applied limit=vsync (ft=%.6f, cap=%.0f FPS, swap_interval=1)",
+                    desired_ft, desired_fps);
             } else if (fps_limit <= 0) {
-                dst::host::LogMsg("FPS_UNLOCK: applied limit=unlimited (ft=0.0, swap_interval=0)");
+                dst::host::LogMsg(
+                    "FPS_UNLOCK: applied limit=unlimited (ft=%.6f, cap=%.0f FPS, swap_interval=0)",
+                    desired_ft, desired_fps);
             } else {
                 dst::host::LogMsg(
-                    "FPS_UNLOCK: applied limit=%d FPS (ft=%.6f, swap_interval=%d)",
-                    fps_limit, desired_ft, (fps_limit > 60) ? 0 : -1);
+                    "FPS_UNLOCK: applied limit=%d FPS (effective=%.0f FPS, ft=%.6f, swap_interval=%d)",
+                    fps_limit, desired_fps, desired_ft, (fps_limit > 60) ? 0 : -1);
             }
         }
     }

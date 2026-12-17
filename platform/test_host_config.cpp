@@ -34,6 +34,11 @@ void TestToggleAndBatchTokens() {
     std::string mode;
     Check(dst::config::ParseBatchModeToken("off", mode) && mode == "off", "ParseBatchModeToken off");
     Check(dst::config::ParseBatchModeToken("  ALL \n", mode) && mode == "all", "ParseBatchModeToken ALL");
+    Check(dst::config::ParseBatchModeToken("v3", mode) && mode == "all", "ParseBatchModeToken v3 alias");
+    Check(dst::config::ParseBatchModeToken("dxt5_atlas", mode) && mode == "dxt5_atlas", "ParseBatchModeToken dxt5_atlas");
+    Check(dst::config::ParseBatchModeToken("DXT5", mode) && mode == "dxt5_atlas", "ParseBatchModeToken DXT5 alias");
+    Check(dst::config::ParseBatchModeToken("rt_atlas # dynamic rt", mode) && mode == "rt_atlas", "ParseBatchModeToken rt_atlas");
+    Check(dst::config::ParseBatchModeToken("rt", mode) && mode == "rt_atlas", "ParseBatchModeToken rt alias");
     Check(dst::config::ParseBatchModeToken("pigman\r\n", mode) && mode == "pigman", "ParseBatchModeToken pigman");
     Check(dst::config::ParseBatchModeToken("telemetry # note", mode) && mode == "telemetry", "ParseBatchModeToken telemetry with trailing note");
     Check(!dst::config::ParseBatchModeToken("invalid", mode), "ParseBatchModeToken invalid");
@@ -102,6 +107,14 @@ void TestKleiPersistentJson() {
     const std::string fps_vsync_str_raw = "{\"fps_limit\":\"vsync\"}";
     Check(dst::config::ParseNativeSettingsJson(fps_vsync_str_raw, data), "Parse string vsync fps_limit json");
     Check(data.has_fps_limit && data.fps_limit == dst::config::kFpsLimitVsync, "fps_limit 'vsync' == vsync");
+
+    const std::string dxt5_raw = "{\"batch_mode\":\"dxt5_atlas\",\"anim_interp\":true}";
+    Check(dst::config::ParseNativeSettingsJson(dxt5_raw, data), "Parse dxt5_atlas batch_mode json");
+    Check(data.has_batch_mode && data.batch_mode == "dxt5_atlas", "batch_mode == dxt5_atlas");
+
+    const std::string rt_raw = "{\"batch_mode\":\"rt_atlas\",\"anim_interp\":false}";
+    Check(dst::config::ParseNativeSettingsJson(rt_raw, data), "Parse rt_atlas batch_mode json");
+    Check(data.has_batch_mode && data.batch_mode == "rt_atlas", "batch_mode == rt_atlas");
 
     Check(!dst::config::ParseNativeSettingsJson("", data), "Reject empty json");
     Check(!dst::config::ParseNativeSettingsJson("not json at all", data), "Reject non-json");

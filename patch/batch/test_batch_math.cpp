@@ -9,6 +9,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "dxt5_atlas_alloc.h"
 
 #ifdef _WIN32
 #define DST_POPEN _popen
@@ -1032,6 +1033,43 @@ int main() {
         sm.flush();
         assert(!sm.batch_active && sm.gl_cap_blend == 0 && sm.gl_cap_calls == 1 && sm.dirty == 0u);
         printf("[PASS] Deferred state-change swallow & barrier sync verified\n");
+    }
+
+    // 14. Verify DXT5 16-byte block RLE lossless roundtrip across edge cases
+    {
+        std::vector<uint8_t> comp, decomp;
+
+        // 14a: All-zero 2048x2048 DXT5 mip (4 MB = 262,144 blocks -> spans 8x 32768-block runs)
+        std::vector<uint8_t> zeros(4u * 1024u * 1024u, 0);
+        assert(Dxt5RleCompress(zeros.data(), zeros.size(), comp));
+        assert(comp.size() == 8u * 18u);
+        assert(Dxt5RleDecompress(comp.data(), comp.size(), zeros.size(), decomp));
+        assert(decomp == zeros);
+
+        // 14b: Mixed transparent runs + unique literal sprite blocks
+        std::vector<uint8_t> mixed(1000u * 16u, 0);
+        for (size_t b = 100; b < 137; ++b) {
+            for (size_t k = 0; k < 16; ++k) mixed[b * 16 + k] = static_cast<uint8_t>((b * 31 + k * 7) & 0xFF);
+        }
+        for (size_t b = 500; b < 550; ++b) {
+            mixed[b * 16 + 0] = 0xAA;
+            mixed[b * 16 + 15] = 0x55;
+        }
+        for (size_t b = 995; b < 1000; ++b) {
+            mixed[b * 16 + 3] = static_cast<uint8_t>(b & 0xFF);
+        }
+        assert(Dxt5RleCompress(mixed.data(), mixed.size(), comp));
+        assert(comp.size() < mixed.size() / 4u);
+        assert(Dxt5RleDecompress(comp.data(), comp.size(), mixed.size(), decomp));
+        assert(decomp == mixed);
+
+        // 14c: Incompressible unique blocks should fall back cleanly (return false)
+        std::vector<uint8_t> unique_blks(64u * 16u, 0);
+        for (size_t b = 0; b < 64; ++b) unique_blks[b * 16] = static_cast<uint8_t>(b);
+        assert(!Dxt5RleCompress(unique_blks.data(), unique_blks.size(), comp));
+        assert(comp.empty());
+
+        printf("[PASS] DXT5 16-byte block RLE roundtrip & fallback verified\n");
     }
     return 0;
 }

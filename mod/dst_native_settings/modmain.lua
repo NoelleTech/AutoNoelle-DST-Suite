@@ -30,14 +30,19 @@ local TEXT = IS_ZH and {
     FPS_LABEL = "渲染帧率上限",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "关闭",
     ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "开启",
+    BATCH_OPT_V3 = "V3 多纹理合批",
+    BATCH_OPT_DXT5 = "V4 DXT5 图集",
+    BATCH_OPT_RT = "V4 RT 图集",
     FPS_VSYNC = "垂直同步",
     FPS_UNLIMITED = "无限制",
-    BATCH_TIP_BASE = "合并相同状态的动画渲染批次以显著降低 Draw Call 与 CPU 开销（点击应用后约 0.5 秒热生效）。",
+    BATCH_TIP_BASE = "热切换 3 种原生合批方案：V3 多纹理（零额外显存）、V4 4×8K DXT5 压缩动态图集（~341 MB 显存）、V4 GPU RT 动态图集（点击应用后约 0.5 秒热生效并自动释放旧图集显存）。",
     ANIM_TIP_BASE = "在固定逻辑步（30 FPS）之间对骨骼关键帧进行平滑补帧，匹配高刷新率显示（点击应用后在下一逻辑帧边界热生效）。",
     FPS_TIP_BASE = "解除原版 60 FPS 渲染上限并动态管理垂直同步，逻辑模拟仍固定 30 FPS 不加速（点击应用后约 0.5 秒热生效）。",
     STATUS_PREFIX = "\n当前状态：",
-    HOST_NOT_DETECTED = "未检测到原生补丁库（libGLESv2.dll / opengl32.dll / libdst_batch.dylib 未加载）。",
-    BATCH_ACTIVE_ALL = "已启用（全量合批）",
+    HOST_NOT_DETECTED = "未检测到原生补丁库（plugin_dst_batch.dll / libGLESv2.dll / opengl32.dll / libdst_batch.dylib 未加载）。",
+    BATCH_ACTIVE_ALL = "已启用（V3 多纹理 14 槽 + 16 材质合批）",
+    BATCH_ACTIVE_DXT5 = "已启用（V4 4×8K DXT5 压缩动态图集 + V3 兜底）",
+    BATCH_ACTIVE_RT = "已启用（V4 GPU FBO RT 动态图集 + V3 兜底）",
     BATCH_ACTIVE_OFF = "已关闭（原生合批旁路）",
     BATCH_ACTIVE_CUSTOM = "已启用（自定义模式：%s）",
     ANIM_OK = "旁挂补间模块已加载并生效中",
@@ -60,14 +65,19 @@ local TEXT = IS_ZH and {
     FPS_LABEL = "Render FPS Limit",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "Disabled",
     ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "Enabled",
+    BATCH_OPT_V3 = "V3 Multi-Tex",
+    BATCH_OPT_DXT5 = "V4 DXT5 Atlas",
+    BATCH_OPT_RT = "V4 RT Atlas",
     FPS_VSYNC = "VSync",
     FPS_UNLIMITED = "Unlimited",
-    BATCH_TIP_BASE = "Batches compatible animation draws to reduce draw calls and CPU overhead (hot-applies in ~0.5s on Apply).",
+    BATCH_TIP_BASE = "Hot-switch between 3 native batching modes: V3 Multi-Tex (0 extra VRAM), V4 4x8K DXT5 Atlas (~341 MB VRAM), and V4 GPU RT Atlas (hot-applies in ~0.5s on Apply).",
     ANIM_TIP_BASE = "Interpolates skeletal keyframe poses between 30 FPS sim ticks for high-refresh displays (hot-arms on next sim tick).",
     FPS_TIP_BASE = "Unlocks the hardcoded 60 FPS render cap and toggles VSync dynamically while keeping 30 FPS sim speed (hot-applies in ~0.5s).",
     STATUS_PREFIX = "\nStatus: ",
-    HOST_NOT_DETECTED = "Native GL host not detected (libGLESv2.dll / opengl32.dll / libdst_batch.dylib not loaded).",
-    BATCH_ACTIVE_ALL = "Active (all draws)",
+    HOST_NOT_DETECTED = "Native GL host not detected (plugin_dst_batch.dll / libGLESv2.dll / opengl32.dll / libdst_batch.dylib not loaded).",
+    BATCH_ACTIVE_ALL = "Active (V3 14-slot multi-texture + 16-mat)",
+    BATCH_ACTIVE_DXT5 = "Active (V4 4x8K DXT5 dynamic atlas + V3 fallback)",
+    BATCH_ACTIVE_RT = "Active (V4 GPU FBO RT dynamic atlas + V3 fallback)",
     BATCH_ACTIVE_OFF = "Disabled (bypassed)",
     BATCH_ACTIVE_CUSTOM = "Active (custom mode: %s)",
     ANIM_OK = "Sidecar loaded and interpolating",
@@ -102,8 +112,15 @@ local cached_status_alive = false
 local FPS_PRESETS = { 60, 90, 120, 144, 240, -1, 0 }
 
 local function NormalizeBatchMode(mode)
-    if mode == "off" then
-        return "off"
+    if type(mode) == "string" then
+        local lower = string.lower(mode)
+        if lower == "off" then
+            return "off"
+        elseif lower == "dxt5_atlas" or lower == "dxt5" or lower == "v4_dxt5" then
+            return "dxt5_atlas"
+        elseif lower == "rt_atlas" or lower == "rt" or lower == "v4_rt" then
+            return "rt_atlas"
+        end
     end
     return "all"
 end
@@ -259,6 +276,10 @@ local function BuildBatchTooltip(status, alive)
         line = TEXT.BATCH_ACTIVE_OFF
     elseif m == "all" then
         line = TEXT.BATCH_ACTIVE_ALL
+    elseif m == "dxt5_atlas" then
+        line = TEXT.BATCH_ACTIVE_DXT5
+    elseif m == "rt_atlas" then
+        line = TEXT.BATCH_ACTIVE_RT
     else
         line = string.format(TEXT.BATCH_ACTIVE_CUSTOM, m)
     end
@@ -412,7 +433,9 @@ AddClassPostConstruct("screens/redux/optionsscreen", function(self)
 
     local batch_options = {
         { text = TEXT.OFF, data = "off" },
-        { text = TEXT.ON, data = "all" },
+        { text = TEXT.BATCH_OPT_V3, data = "all" },
+        { text = TEXT.BATCH_OPT_DXT5, data = "dxt5_atlas" },
+        { text = TEXT.BATCH_OPT_RT, data = "rt_atlas" },
     }
     local anim_options = {
         { text = TEXT.OFF, data = false },

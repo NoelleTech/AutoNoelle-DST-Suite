@@ -34,6 +34,9 @@ std::atomic<uint64_t> g_stats_sim_ticks{0};
 std::atomic<uint64_t> g_cache_gen{1};
 std::atomic<bool> g_sim_sync_active{false};
 std::atomic<int> g_frame_time_scale_x100{100};
+bool g_periodic_stats_enabled = false;
+uint64_t g_stats_window_frames = 0;
+std::chrono::steady_clock::time_point g_stats_window_start = std::chrono::steady_clock::now();
 
 dst::anim_interp::SubtickClock g_clock;
 
@@ -785,6 +788,20 @@ DST_PLUGIN_EXPORT int DST_PLUGIN_CALL dst_plugin_init(const DstHostApi* host) {
             g_desired_enabled.store(parsed, std::memory_order_relaxed);
         }
     }
+    {
+        bool stats_on = false;
+        const std::string stats_env = PluginGetEnv("DST_ANIM_INTERP_STATS");
+        if (!stats_env.empty() && ParseToggleString(stats_env, stats_on)) {
+            g_periodic_stats_enabled = stats_on;
+        } else {
+            const std::string prof_env = PluginGetEnv("DST_BATCH_PROFILE");
+            if (!prof_env.empty() && ParseToggleString(prof_env, stats_on)) {
+                g_periodic_stats_enabled = stats_on;
+            }
+        }
+        g_stats_window_frames = 0;
+        g_stats_window_start = std::chrono::steady_clock::now();
+    }
     PollHotToggleSetting(false);
 
 #if defined(__APPLE__) && defined(__x86_64__)
@@ -799,10 +816,23 @@ DST_PLUGIN_EXPORT int DST_PLUGIN_CALL dst_plugin_init(const DstHostApi* host) {
 
 DST_PLUGIN_EXPORT void DST_PLUGIN_CALL dst_plugin_on_end_of_frame(void) {
     const uint64_t frame = g_render_frame.fetch_add(1, std::memory_order_relaxed) + 1;
+    ++g_stats_window_frames;
     if (frame % 30u == 0u) {
         PollHotToggleSetting(true);
     }
-    if (frame % 120u == 0u) {
+    if (frame % 60u == 0u) {
+        if (!g_periodic_stats_enabled) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const double sec = std::chrono::duration<double>(now - g_stats_window_start).count();
+        if (sec < 2.0) {
+            return;
+        }
+        const uint64_t win_frames = g_stats_window_frames;
+        g_stats_window_frames = 0;
+        g_stats_window_start = now;
+
         const uint64_t nz_frames = g_stats_nz_subtick_frames.exchange(0, std::memory_order_relaxed);
         const uint64_t sum_ms_x100 = g_stats_subtick_ms_sum_x100.exchange(0, std::memory_order_relaxed);
         const uint64_t boosts = g_stats_queue_boosts.exchange(0, std::memory_order_relaxed);
@@ -823,13 +853,14 @@ DST_PLUGIN_EXPORT void DST_PLUGIN_CALL dst_plugin_on_end_of_frame(void) {
         const double ts = static_cast<double>(g_frame_time_scale_x100.load(std::memory_order_relaxed)) / 100.0;
 
         PluginLog(
-            "[DSTAnimInterp] enabled=%d hooks=%d/%d sim_sync=%d ts=%.2f nz_subtick_frames=%llu/120 avg_subtick_ms=%.2f queue_boosts=%llu renders=%llu interp_hits=%llu interp_elems=%llu snap_skips=%llu cache=%.1f%%(%llu/%llu) sim_ticks=%llu",
+            "[DSTAnimInterp] enabled=%d hooks=%d/%d sim_sync=%d ts=%.2f nz_subtick_frames=%llu/%llu avg_subtick_ms=%.2f queue_boosts=%llu renders=%llu interp_hits=%llu interp_elems=%llu snap_skips=%llu cache=%.1f%%(%llu/%llu) sim_ticks=%llu",
             g_enabled.load(std::memory_order_relaxed) ? 1 : 0,
             g_hooks_installed.load(std::memory_order_relaxed),
             g_hooks_expected.load(std::memory_order_relaxed),
             g_sim_sync_active.load(std::memory_order_relaxed) ? 1 : 0,
             ts,
             static_cast<unsigned long long>(nz_frames),
+            static_cast<unsigned long long>(win_frames),
             avg_subtick_ms,
             static_cast<unsigned long long>(boosts),
             static_cast<unsigned long long>(renders),

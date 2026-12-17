@@ -3,6 +3,7 @@
 #include "../platform/host.h"
 #include "../platform/sidecar_loader.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -21,6 +22,7 @@ int g_last_fps_limit = -999;
 bool g_last_fps_active = false;
 std::string g_last_fps_reason;
 bool g_status_initialized = false;
+std::chrono::steady_clock::time_point g_last_status_write{};
 
 void SyncNativeStatus(bool force) {
     const char* batch_mode = dst::batch::GetCurrentModeName();
@@ -52,6 +54,7 @@ void SyncNativeStatus(bool force) {
     g_last_fps_limit = fps.limit;
     g_last_fps_active = fps.active;
     g_last_fps_reason = fps_reason_str;
+    g_last_status_write = std::chrono::steady_clock::now();
 
     dst::host::WriteNativeStatus(
         batch_mode,
@@ -73,10 +76,11 @@ void OnEndOfFrame() {
     dst::sidecar::OnEndOfFrame();
     dst::fps::OnEndOfFrame();
     const uint64_t frame = ++g_status_frame;
-    if (frame % 120u == 0u) {
-        SyncNativeStatus(true);
-    } else if (frame % 30u == 0u) {
-        SyncNativeStatus(false);
+    if (frame % 30u == 0u) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool heartbeat_due = !g_status_initialized ||
+            std::chrono::duration<double>(now - g_last_status_write).count() >= 2.0;
+        SyncNativeStatus(heartbeat_due);
     }
 }
 
@@ -148,13 +152,16 @@ void* LookupHookedGLProc(const char* symbol) {
         { "glBufferSubDataARB", reinterpret_cast<void*>(&Hook_glBufferSubData) },
         { "glMapBuffer", reinterpret_cast<void*>(&Hook_glMapBuffer) },
         { "glMapBufferARB", reinterpret_cast<void*>(&Hook_glMapBuffer) },
+        { "glMapBufferOES", reinterpret_cast<void*>(&Hook_glMapBuffer) },
         { "glUnmapBuffer", reinterpret_cast<void*>(&Hook_glUnmapBuffer) },
         { "glUnmapBufferARB", reinterpret_cast<void*>(&Hook_glUnmapBuffer) },
+        { "glUnmapBufferOES", reinterpret_cast<void*>(&Hook_glUnmapBuffer) },
         { "glDeleteBuffers", reinterpret_cast<void*>(&Hook_glDeleteBuffers) },
         { "glDeleteBuffersARB", reinterpret_cast<void*>(&Hook_glDeleteBuffers) },
         { "glBindVertexArray", reinterpret_cast<void*>(&Hook_glBindVertexArray) },
         { "glBindVertexArrayARB", reinterpret_cast<void*>(&Hook_glBindVertexArray) },
         { "glBindVertexArrayAPPLE", reinterpret_cast<void*>(&Hook_glBindVertexArray) },
+        { "glBindVertexArrayOES", reinterpret_cast<void*>(&Hook_glBindVertexArray) },
         { "glVertexAttribPointer", reinterpret_cast<void*>(&Hook_glVertexAttribPointer) },
         { "glVertexAttribPointerARB", reinterpret_cast<void*>(&Hook_glVertexAttribPointer) },
         { "glEnableVertexAttribArray", reinterpret_cast<void*>(&Hook_glEnableVertexAttribArray) },
@@ -174,6 +181,10 @@ void* LookupHookedGLProc(const char* symbol) {
         { "glViewport", reinterpret_cast<void*>(&Hook_glViewport) },
         { "glBindFramebuffer", reinterpret_cast<void*>(&Hook_glBindFramebuffer) },
         { "glBindFramebufferEXT", reinterpret_cast<void*>(&Hook_glBindFramebuffer) },
+        { "glBindFramebufferOES", reinterpret_cast<void*>(&Hook_glBindFramebuffer) },
+        { "glFramebufferTexture2D", reinterpret_cast<void*>(&Hook_glFramebufferTexture2D) },
+        { "glFramebufferTexture2DEXT", reinterpret_cast<void*>(&Hook_glFramebufferTexture2D) },
+        { "glFramebufferTexture2DOES", reinterpret_cast<void*>(&Hook_glFramebufferTexture2D) },
         { "glFinish", reinterpret_cast<void*>(&Hook_glFinish) },
         { "glFlush", reinterpret_cast<void*>(&Hook_glFlush) },
         { "glDrawElements", reinterpret_cast<void*>(&Hook_glDrawElements) },

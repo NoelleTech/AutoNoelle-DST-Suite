@@ -121,6 +121,18 @@ inline bool ParseBatchModeToken(const std::string& raw, std::string& out_mode) {
         out_mode = tok;
         return true;
     }
+    if (tok == "v3" || tok == "multi_tex") {
+        out_mode = "all";
+        return true;
+    }
+    if (tok == "dxt5_atlas" || tok == "dxt5" || tok == "v4_dxt5") {
+        out_mode = "dxt5_atlas";
+        return true;
+    }
+    if (tok == "rt_atlas" || tok == "rt" || tok == "v4_rt") {
+        out_mode = "rt_atlas";
+        return true;
+    }
     return false;
 }
 

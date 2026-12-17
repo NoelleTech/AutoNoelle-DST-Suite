@@ -29,6 +29,7 @@ PFN_glEnableVertexAttribArray real_glEnableVertexAttribArray = nullptr;
 PFN_glDisableVertexAttribArray real_glDisableVertexAttribArray = nullptr;
 PFN_glBindVertexArray real_glBindVertexArray = nullptr;
 PFN_glGenVertexArrays real_glGenVertexArrays = nullptr;
+PFN_glDeleteVertexArrays real_glDeleteVertexArrays = nullptr;
 PFN_glGenVertexArraysAPPLE real_glGenVertexArraysAPPLE = nullptr;
 PFN_glBindVertexArrayAPPLE real_glBindVertexArrayAPPLE = nullptr;
 PFN_glUseProgram real_glUseProgram = nullptr;
@@ -61,6 +62,11 @@ PFN_glActiveTexture real_glActiveTexture = nullptr;
 PFN_glCompressedTexImage2D real_glCompressedTexImage2D = nullptr;
 PFN_glCompressedTexSubImage2D real_glCompressedTexSubImage2D = nullptr;
 PFN_glBindFramebuffer real_glBindFramebuffer = nullptr;
+PFN_glGenFramebuffers real_glGenFramebuffers = nullptr;
+PFN_glDeleteFramebuffers real_glDeleteFramebuffers = nullptr;
+PFN_glFramebufferTexture2D real_glFramebufferTexture2D = nullptr;
+PFN_glCheckFramebufferStatus real_glCheckFramebufferStatus = nullptr;
+PFN_glGenerateMipmap real_glGenerateMipmap = nullptr;
 PFN_glBlendFuncSeparate real_glBlendFuncSeparate = nullptr;
 
 void EnsureContextFunctionsLoaded() {
@@ -137,6 +143,7 @@ void PlatformInit() {
     ResolveGLSym(real_glDisableVertexAttribArray, "glDisableVertexAttribArray", "glDisableVertexAttribArrayARB");
     ResolveGLSym(real_glBindVertexArray, "glBindVertexArray", "glBindVertexArrayAPPLE");
     ResolveGLSym(real_glGenVertexArrays, "glGenVertexArrays");
+    ResolveGLSym(real_glDeleteVertexArrays, "glDeleteVertexArrays", "glDeleteVertexArraysAPPLE");
     ResolveGLSym(real_glGenVertexArraysAPPLE, "glGenVertexArraysAPPLE");
     ResolveGLSym(real_glBindVertexArrayAPPLE, "glBindVertexArrayAPPLE");
     ResolveGLSym(real_glUseProgram, "glUseProgram", "glUseProgramObjectARB");
@@ -169,6 +176,11 @@ void PlatformInit() {
     ResolveGLSym(real_glCompressedTexImage2D, "glCompressedTexImage2D", "glCompressedTexImage2DARB");
     ResolveGLSym(real_glCompressedTexSubImage2D, "glCompressedTexSubImage2D", "glCompressedTexSubImage2DARB");
     ResolveGLSym(real_glBindFramebuffer, "glBindFramebuffer", "glBindFramebufferEXT");
+    ResolveGLSym(real_glGenFramebuffers, "glGenFramebuffers", "glGenFramebuffersEXT");
+    ResolveGLSym(real_glDeleteFramebuffers, "glDeleteFramebuffers", "glDeleteFramebuffersEXT");
+    ResolveGLSym(real_glFramebufferTexture2D, "glFramebufferTexture2D", "glFramebufferTexture2DEXT");
+    ResolveGLSym(real_glCheckFramebufferStatus, "glCheckFramebufferStatus", "glCheckFramebufferStatusEXT");
+    ResolveGLSym(real_glGenerateMipmap, "glGenerateMipmap", "glGenerateMipmapEXT");
     ResolveGLSym(real_glBlendFuncSeparate, "glBlendFuncSeparate", "glBlendFuncSeparateEXT");
 
     InstallFlushBufferHook();

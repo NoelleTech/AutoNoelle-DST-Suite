@@ -1,10 +1,12 @@
 #include "batch_patch.h"
+#include "v4_atlases.h"
 #include "../../platform/config_parse.h"
 #include "../../platform/gl_api.h"
 #include "../../platform/host.h"
 
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -40,6 +42,8 @@ enum class BatchMode : int {
     Telemetry = 1,
     Pigman = 2,
     All = 3,
+    Dxt5Atlas = 4,
+    RtAtlas = 5,
 };
 
 static std::atomic<int> g_batch_mode{static_cast<int>(BatchMode::All)};
@@ -50,17 +54,23 @@ static const char* ModeName(BatchMode m) {
         case BatchMode::Telemetry: return "telemetry";
         case BatchMode::Pigman: return "pigman";
         case BatchMode::All: return "all";
+        case BatchMode::Dxt5Atlas: return "dxt5_atlas";
+        case BatchMode::RtAtlas: return "rt_atlas";
     }
     return "all";
 }
 
 static BatchMode ParseModeString(const char* s) {
     if (!s) return BatchMode::All;
-    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
-    if (strncmp(s, "off", 3) == 0) return BatchMode::Off;
-    if (strncmp(s, "telemetry", 9) == 0) return BatchMode::Telemetry;
-    if (strncmp(s, "all", 3) == 0) return BatchMode::All;
-    if (strncmp(s, "pigman", 6) == 0) return BatchMode::Pigman;
+    std::string tok;
+    if (!dst::config::ParseBatchModeToken(s, tok)) {
+        return BatchMode::All;
+    }
+    if (tok == "off") return BatchMode::Off;
+    if (tok == "telemetry") return BatchMode::Telemetry;
+    if (tok == "pigman") return BatchMode::Pigman;
+    if (tok == "dxt5_atlas") return BatchMode::Dxt5Atlas;
+    if (tok == "rt_atlas") return BatchMode::RtAtlas;
     return BatchMode::All;
 }
 
@@ -1078,6 +1088,7 @@ enum class FlushReason : int {
 
 struct FrameStats {
     uint64_t frames = 0;
+    uint64_t window_frames = 0;
     uint64_t total_gl_draws = 0;
     uint64_t anim_draws_in = 0;
     uint64_t pig_draws_in = 0;
@@ -1086,6 +1097,8 @@ struct FrameStats {
     uint64_t pig_verts_out = 0;
     uint64_t total_batch_tex_slots = 0;
     uint64_t total_batch_mat_slots = 0;
+    uint64_t atlas_hits = 0;
+    uint64_t atlas_misses = 0;
     uint64_t suppressed_gl_calls = 0;
     uint64_t batch_cpu_ns = 0;
     uint64_t flush_cpu_ns = 0;
@@ -1193,6 +1206,7 @@ struct ThreadGLState {
     uint32_t remap_gen = 0;
 
     bool gl_res_initialized = false;
+    bool use_dynamic_subdata = false;
     GLuint batch_vao = 0;
     PFN_glBindVertexArray batch_bind_vao_fn = nullptr;
     GLuint batch_vbo = 0;
@@ -1200,16 +1214,25 @@ struct ThreadGLState {
     size_t batch_vbo_cap = 0;
     size_t batch_ibo_cap = 0;
 
+    BatchMode active_atlas_mode = BatchMode::All;
+    v4::Dxt5DynamicAtlas dxt5_atlas;
+    v4::DynamicRTAtlas rt_atlas;
+
     FrameStats stats;
 
-    ThreadGLState() {
-        verts.resize(MAX_BATCH_VERTS);
-        indices.resize(MAX_BATCH_INDICES);
-        remap.resize(4096);
+    void EnsureScratchBuffers() {
+        if (verts.empty()) verts.resize(MAX_BATCH_VERTS);
+        if (indices.empty()) indices.resize(MAX_BATCH_INDICES);
+        if (remap.empty()) remap.resize(4096);
     }
 };
 
-static thread_local ThreadGLState tl;
+static v4::SharedTexTracking g_tex_tracking;
+
+// Context-owned GL state (DST uses a single active GL context; with Threaded Renderer enabled
+// on Windows, the context is created on the main thread and handed off to the render thread
+// via eglMakeCurrent, so this state must stay attached to the context rather than thread_local).
+static ThreadGLState tl;
 
 static inline VAOState& CurrentVAO() {
     if (tl.bound_vao == 0) return tl.vao0;
@@ -1320,6 +1343,21 @@ static void ApplyDeferredStatesToGL() {
     tl.deferred_state_mask = 0;
 }
 
+static bool ContainsIgnoreCase(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !*needle) return false;
+    const size_t nlen = std::strlen(needle);
+    for (const char* p = haystack; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0' &&
+               std::tolower(static_cast<unsigned char>(p[i])) ==
+                   std::tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
 static void EnsureBatchGLResources() {
     if (tl.gl_res_initialized) return;
     tl.gl_res_initialized = true;
@@ -1330,6 +1368,7 @@ static void EnsureBatchGLResources() {
     if (tl.batch_ibo == 0) real_glGenBuffers(1, &tl.batch_ibo);
 
     const char* ver = reinterpret_cast<const char*>(real_glGetString(GL_VERSION));
+    const char* ren = reinterpret_cast<const char*>(real_glGetString(GL_RENDERER));
     const bool is_gl2 = (ver != nullptr && ver[0] == '2');
 
     const char* vao_flavor = "none";
@@ -1365,12 +1404,21 @@ static void EnsureBatchGLResources() {
     }
 
 #if defined(_WIN32)
-    constexpr const char* kUploadMode = "dynamic_subdata";
+    // Legacy ANGLE D3D9 suffers severe buffer churn and memory growth on per-batch
+    // glBufferData(GL_STREAM_DRAW), so keep grow-only GL_DYNAMIC_DRAW + glBufferSubData there.
+    // Modern ANGLE Vulkan / D3D11 / OpenGL suballocate GL_STREAM_DRAW cleanly without
+    // breaking Vulkan render passes via in-use offset-0 glBufferSubData copies.
+    const bool modern_stream_backend =
+        ContainsIgnoreCase(ren, "Vulkan") ||
+        ContainsIgnoreCase(ren, "Direct3D11") ||
+        ContainsIgnoreCase(ren, "OpenGL");
+    tl.use_dynamic_subdata = !modern_stream_backend;
 #else
-    constexpr const char* kUploadMode = "stream_orphan";
+    tl.use_dynamic_subdata = false;
 #endif
-    LogMsg("[DSTBatch] GL resources ready (GL_VERSION=%s, batch_vao=%u[%s], upload=%s)",
-           ver ? ver : "null", tl.batch_vao, vao_flavor, kUploadMode);
+    const char* upload_mode = tl.use_dynamic_subdata ? "dynamic_subdata" : "stream_orphan";
+    LogMsg("[DSTBatch] GL resources ready (GL_VERSION=%s, GL_RENDERER=%s, batch_vao=%u[%s], upload=%s)",
+           ver ? ver : "null", ren ? ren : "null", tl.batch_vao, vao_flavor, upload_mode);
 }
 
 static void FlushBatch(FlushReason reason) {
@@ -1404,7 +1452,27 @@ static void FlushBatch(FlushReason reason) {
 
     GLuint orig_vao = tl.bound_vao;
     GLuint orig_vbo = tl.bound_vbo;
+    if (!tl.vbo_synced && real_glGetIntegerv) {
+        GLint cur_vbo = 0;
+        real_glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &cur_vbo);
+        if (cur_vbo >= 0) {
+            orig_vbo = static_cast<GLuint>(cur_vbo);
+            tl.bound_vbo = orig_vbo;
+            tl.vbo_synced = true;
+        }
+    }
     GLuint orig_ibo = tl.bound_ibo;
+    if (!tl.ibo_synced && orig_vao == 0 && real_glGetIntegerv) {
+        GLint cur_ibo = 0;
+        real_glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &cur_ibo);
+        if (cur_ibo >= 0) {
+            orig_ibo = static_cast<GLuint>(cur_ibo);
+            tl.bound_ibo = orig_ibo;
+            tl.ibo_synced = true;
+            tl.vao0.elem_buffer = orig_ibo;
+            tl.vao0.elem_synced = true;
+        }
+    }
     GLuint orig_prog = tl.bound_program;
 
     EnsureBatchGLResources();
@@ -1415,39 +1483,40 @@ static void FlushBatch(FlushReason reason) {
         real_glBindVertexArray(0);
     }
 
-#if defined(_WIN32)
-    // On Windows ANGLE (GLES2 -> D3D9), repeated glBufferData(GL_STREAM_DRAW) per batch causes
-    // severe driver/ANGLE buffer churn and memory growth. Use a grow-only GL_DYNAMIC_DRAW buffer
-    // updated in place via glBufferSubData.
-    const size_t vbytes = n_verts * sizeof(BatchVertex);
-    real_glBindBuffer(GL_ARRAY_BUFFER, tl.batch_vbo);
-    if (vbytes > tl.batch_vbo_cap) {
-        const size_t new_cap = std::min(
-            MAX_BATCH_VERTS * sizeof(BatchVertex),
-            std::max(vbytes, std::max<size_t>(tl.batch_vbo_cap * 2u, 256u * 1024u)));
-        real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(new_cap), nullptr, GL_DYNAMIC_DRAW);
-        tl.batch_vbo_cap = new_cap;
-    }
-    real_glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(vbytes), tl.verts.data());
+    if (tl.use_dynamic_subdata) {
+        // On legacy Windows ANGLE (GLES2 -> D3D9), repeated glBufferData(GL_STREAM_DRAW) per batch
+        // causes severe driver/ANGLE buffer churn and memory growth. Use a grow-only GL_DYNAMIC_DRAW
+        // buffer updated in place via glBufferSubData.
+        const size_t vbytes = n_verts * sizeof(BatchVertex);
+        real_glBindBuffer(GL_ARRAY_BUFFER, tl.batch_vbo);
+        if (vbytes > tl.batch_vbo_cap) {
+            const size_t new_cap = std::min(
+                MAX_BATCH_VERTS * sizeof(BatchVertex),
+                std::max(vbytes, std::max<size_t>(tl.batch_vbo_cap * 2u, 256u * 1024u)));
+            real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(new_cap), nullptr, GL_DYNAMIC_DRAW);
+            tl.batch_vbo_cap = new_cap;
+        }
+        real_glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(vbytes), tl.verts.data());
 
-    const size_t ibytes = n_idx * sizeof(uint16_t);
-    real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
-    if (ibytes > tl.batch_ibo_cap) {
-        const size_t new_cap = std::min(
-            MAX_BATCH_INDICES * sizeof(uint16_t),
-            std::max(ibytes, std::max<size_t>(tl.batch_ibo_cap * 2u, 64u * 1024u)));
-        real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(new_cap), nullptr, GL_DYNAMIC_DRAW);
-        tl.batch_ibo_cap = new_cap;
-    }
-    real_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(ibytes), tl.indices.data());
-#else
-    // Upload exact batch size via GL_STREAM_DRAW (zero Copy-on-Write in Metal driver)
-    real_glBindBuffer(GL_ARRAY_BUFFER, tl.batch_vbo);
-    real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(n_verts * sizeof(BatchVertex)), tl.verts.data(), GL_STREAM_DRAW);
+        const size_t ibytes = n_idx * sizeof(uint16_t);
+        real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
+        if (ibytes > tl.batch_ibo_cap) {
+            const size_t new_cap = std::min(
+                MAX_BATCH_INDICES * sizeof(uint16_t),
+                std::max(ibytes, std::max<size_t>(tl.batch_ibo_cap * 2u, 64u * 1024u)));
+            real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(new_cap), nullptr, GL_DYNAMIC_DRAW);
+            tl.batch_ibo_cap = new_cap;
+        }
+        real_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(ibytes), tl.indices.data());
+    } else {
+        // Upload exact batch size via GL_STREAM_DRAW (zero Copy-on-Write in Metal driver,
+        // and clean BufferPool suballocation without render-pass breaks in ANGLE Vulkan/D3D11).
+        real_glBindBuffer(GL_ARRAY_BUFFER, tl.batch_vbo);
+        real_glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(n_verts * sizeof(BatchVertex)), tl.verts.data(), GL_STREAM_DRAW);
 
-    real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
-    real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(n_idx * sizeof(uint16_t)), tl.indices.data(), GL_STREAM_DRAW);
-#endif
+        real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.batch_ibo);
+        real_glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(n_idx * sizeof(uint16_t)), tl.indices.data(), GL_STREAM_DRAW);
+    }
 
     real_glUseProgram(ps->batch_prog);
 
@@ -1649,13 +1718,20 @@ static void FlushBatch(FlushReason reason) {
         // Restore VAO 0 attribs 0 & 1 and element buffer cleanly
         VAOState& vao0 = tl.vao0;
         for (GLuint idx = 0; idx < 2; ++idx) {
-            const AttribDesc& a = vao0.attribs[idx];
-            if (a.enabled) {
+            AttribDesc& a = vao0.attribs[idx];
+            if (a.enabled && a.ptr_synced && a.size > 0) {
                 real_glEnableVertexAttribArray(idx);
                 real_glBindBuffer(GL_ARRAY_BUFFER, a.vbo);
                 real_glVertexAttribPointer(idx, a.size, a.type, a.normalized, a.stride, a.ptr);
             } else {
-                real_glDisableVertexAttribArray(idx);
+                if (a.enabled) {
+                    real_glEnableVertexAttribArray(idx);
+                } else {
+                    real_glDisableVertexAttribArray(idx);
+                }
+                // FlushBatch overwrote GL's attrib pointer with tl.batch_vbo; ensure next game
+                // glVertexAttribPointer call on this slot is not suppressed by cache.
+                a.ptr_synced = false;
             }
         }
         real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, vao0.elem_buffer);
@@ -1761,24 +1837,210 @@ static inline uint32_t ReadSrcIdx(bool is_indexed, GLint first, size_t elem_size
     return raw_idx[i];
 }
 
-static inline int ResolveTexSlot(const GLuint draw_tex[3], int os, int max_slots, int local_slot[3], bool& tex_overflow) {
-    int slot_idx = local_slot[os];
-    if (slot_idx >= 0) return slot_idx;
-    const GLuint t = draw_tex[os];
+#if defined(_MSC_VER)
+#define DST_FORCEINLINE __forceinline
+#define DST_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define DST_FORCEINLINE inline __attribute__((always_inline))
+#define DST_NOINLINE __attribute__((noinline))
+#else
+#define DST_FORCEINLINE inline
+#define DST_NOINLINE
+#endif
+
+struct DrawAtlasSlot {
+    GLuint eff_tex = 0;
+    bool remap_uv = false;
+    bool is_hit = false;
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float du = 0.0f;
+    float dv = 0.0f;
+    float min_u = 0.0f;
+    float max_u = 1.0f;
+    float min_v = 0.0f;
+    float max_v = 1.0f;
+};
+
+static DST_NOINLINE int ResolveTexSlotDirectSlow(GLuint tex, int max_slots, bool& tex_overflow) {
     for (int k = 0; k < tl.batch_tex_count; ++k) {
-        if (tl.batch_tex_slots[k] == t) {
-            local_slot[os] = k;
+        if (tl.batch_tex_slots[k] == tex) {
             return k;
         }
     }
     if (tl.batch_tex_count < max_slots) {
-        slot_idx = tl.batch_tex_count++;
-        tl.batch_tex_slots[slot_idx] = t;
-        local_slot[os] = slot_idx;
+        const int slot_idx = tl.batch_tex_count++;
+        tl.batch_tex_slots[slot_idx] = tex;
         return slot_idx;
     }
     tex_overflow = true;
     return 0;
+}
+
+static DST_NOINLINE void NoteAtlasMissSlow(BatchMode bmode, GLuint t) {
+    if (t == 0) return;
+    if (bmode == BatchMode::Dxt5Atlas) {
+        tl.dxt5_atlas.NoteCandidate(t);
+    } else if (bmode == BatchMode::RtAtlas) {
+        tl.rt_atlas.NoteCandidate(t, tl.stats.frames);
+    }
+}
+
+static DST_FORCEINLINE int ResolveTexSlot(const GLuint draw_tex[3], int os, int max_slots, int local_slot[3], bool& tex_overflow) {
+    int slot_idx = local_slot[os];
+    if (slot_idx >= 0) return slot_idx;
+    slot_idx = ResolveTexSlotDirectSlow(draw_tex[os], max_slots, tex_overflow);
+    if (!tex_overflow) {
+        local_slot[os] = slot_idx;
+    }
+    return slot_idx;
+}
+
+template <bool UseAtlas>
+static DST_FORCEINLINE int ResolveTexAndUVT(const GLuint draw_tex[3], const DrawAtlasSlot atlas_slots[3],
+                                            BatchMode bmode, int os, int max_slots,
+                                            int local_slot[3], int local_atlas_slot[3], bool noted_os[3],
+                                            float& io_u, float& io_v,
+                                            uint64_t& draw_hits, uint64_t& draw_misses,
+                                            bool& tex_overflow) {
+    if (!UseAtlas) {
+        return ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow);
+    }
+
+    const DrawAtlasSlot& as = atlas_slots[os];
+    if (as.remap_uv) {
+        if (io_u >= -0.001f && io_u <= 1.001f && io_v >= -0.001f && io_v <= 1.001f) {
+            const float cu = (io_u < as.min_u) ? as.min_u : ((io_u > as.max_u) ? as.max_u : io_u);
+            const float cv = (io_v < as.min_v) ? as.min_v : ((io_v > as.max_v) ? as.max_v : io_v);
+            io_u = as.u0 + cu * as.du;
+            io_v = as.v0 + cv * as.dv;
+            draw_hits++;
+            int slot_idx = local_atlas_slot[os];
+            if (slot_idx >= 0) return slot_idx;
+            slot_idx = ResolveTexSlotDirectSlow(as.eff_tex, max_slots, tex_overflow);
+            if (!tex_overflow) {
+                local_atlas_slot[os] = slot_idx;
+            }
+            return slot_idx;
+        }
+    } else if (!noted_os[os]) {
+        noted_os[os] = true;
+        NoteAtlasMissSlow(bmode, draw_tex[os]);
+    }
+
+    draw_misses++;
+    return ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow);
+}
+
+static DST_FORCEINLINE int ResolveTexAndUV(const GLuint draw_tex[3], const DrawAtlasSlot atlas_slots[3],
+                                           bool use_atlas, BatchMode bmode, int os, int max_slots,
+                                           int local_slot[3], int local_atlas_slot[3], bool noted_os[3],
+                                           float& io_u, float& io_v,
+                                           uint64_t& draw_hits, uint64_t& draw_misses,
+                                           bool& tex_overflow) {
+    if (use_atlas) {
+        return ResolveTexAndUVT<true>(draw_tex, atlas_slots, bmode, os, max_slots,
+                                      local_slot, local_atlas_slot, noted_os, io_u, io_v,
+                                      draw_hits, draw_misses, tex_overflow);
+    }
+    return ResolveTexAndUVT<false>(draw_tex, atlas_slots, bmode, os, max_slots,
+                                   local_slot, local_atlas_slot, noted_os, io_u, io_v,
+                                   draw_hits, draw_misses, tex_overflow);
+}
+
+static DST_NOINLINE RemapSlot* GrowRemapTableSlow(uint32_t src_v, size_t& out_sz) {
+    size_t new_sz = tl.remap.size() * 2;
+    if (new_sz == 0) new_sz = 1024;
+    while (new_sz <= src_v) new_sz *= 2;
+    tl.remap.resize(new_sz);
+    out_sz = new_sz;
+    return tl.remap.data();
+}
+
+template <bool UseAtlas, bool IsTriStrip>
+static void PackIndexed16NonSkinned(
+    const uint16_t* idx16, GLsizei count,
+    const uint8_t* raw_verts_base, size_t vbo_avail_bytes, size_t stride,
+    const float* mw, bool triple, int max_slots, BatchMode bmode, float out_m,
+    const GLuint draw_tex[3], const DrawAtlasSlot atlas_slots[3],
+    int local_slot[3], int local_atlas_slot[3], bool noted_os[3],
+    uint32_t cur_gen, BatchVertex* v_base, uint16_t* i_base,
+    size_t& v_cnt, size_t& i_cnt,
+    uint64_t& draw_atlas_hits, uint64_t& draw_atlas_misses, bool& tex_overflow) {
+
+    const float mw0 = mw[0], mw1 = mw[1], mw2 = mw[2];
+    const float mw4 = mw[4], mw5 = mw[5], mw6 = mw[6];
+    const float mw12 = mw[12], mw13 = mw[13], mw14 = mw[14];
+    RemapSlot* remap_ptr = tl.remap.data();
+    size_t remap_sz = tl.remap.size();
+    size_t vc = v_cnt;
+    size_t ic = i_cnt;
+    uint64_t hits = draw_atlas_hits;
+    uint64_t misses = draw_atlas_misses;
+
+    uint16_t prev0 = 0, prev1 = 0;
+    for (GLsizei i = 0; i < count; ++i) {
+        const uint32_t src_v = idx16[i];
+        if (src_v >= remap_sz) {
+            remap_ptr = GrowRemapTableSlow(src_v, remap_sz);
+        }
+        RemapSlot& slot = remap_ptr[src_v];
+        uint16_t dst_idx;
+        if (slot.gen == cur_gen) {
+            dst_idx = slot.dst;
+        } else {
+            const size_t byte_off = static_cast<size_t>(src_v) * stride;
+            float xyuv[4] = {0, 0, 0, 0};
+            if (byte_off + sizeof(xyuv) <= vbo_avail_bytes) {
+                memcpy(xyuv, raw_verts_base + byte_off, sizeof(xyuv));
+            }
+            const float px = xyuv[0];
+            const float py = xyuv[1];
+            const float raw_u = xyuv[2];
+            float v = xyuv[3];
+
+            const float sampler_idx = FastSamplerIdx(raw_u);
+            float u = raw_u - 2.0f * sampler_idx;
+            const int os = (sampler_idx < 0.5f) ? 0
+                                                : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
+            const int s_idx = ResolveTexAndUVT<UseAtlas>(
+                draw_tex, atlas_slots, bmode, os, max_slots,
+                local_slot, local_atlas_slot, noted_os, u, v,
+                hits, misses, tex_overflow);
+            if (tex_overflow) break;
+
+            const float wx = mw0 * px + mw4 * py + mw12;
+            const float wy = mw1 * px + mw5 * py + mw13;
+            const float wz = mw2 * px + mw6 * py + mw14;
+            dst_idx = static_cast<uint16_t>(vc);
+            v_base[vc++] = BatchVertex{wx, wy, wz, u, v, static_cast<float>(s_idx), out_m};
+            slot.gen = cur_gen;
+            slot.dst = dst_idx;
+        }
+
+        if (!IsTriStrip) {
+            i_base[ic++] = dst_idx;
+        } else {
+            if (i >= 2) {
+                if ((i - 2) & 1) {
+                    i_base[ic++] = prev0;
+                    i_base[ic++] = dst_idx;
+                    i_base[ic++] = prev1;
+                } else {
+                    i_base[ic++] = prev0;
+                    i_base[ic++] = prev1;
+                    i_base[ic++] = dst_idx;
+                }
+            }
+            prev0 = prev1;
+            prev1 = dst_idx;
+        }
+    }
+
+    v_cnt = vc;
+    i_cnt = ic;
+    draw_atlas_hits = hits;
+    draw_atlas_misses = misses;
 }
 
 static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei count, GLenum idx_type, const void* idx_ptr) {
@@ -1987,6 +2249,9 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                                                       : ((su1 >= 0 && su1 < 16) ? tl.bound_tex_2d[su1] : 0)
     };
 
+    if (tl.verts.empty()) {
+        tl.EnsureScratchBuffers();
+    }
     BatchVertex* const v_base = tl.verts.data();
     uint16_t* const i_base = tl.indices.data();
     const bool use_multi_tex = (ps->multi_tex_slots > 0);
@@ -2002,6 +2267,74 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
             max_slots = kDedicatedTexSlots;
         }
     }
+
+    const bool use_atlas = use_multi_tex && (bmode == BatchMode::Dxt5Atlas || bmode == BatchMode::RtAtlas);
+    DrawAtlasSlot atlas_slots[3];
+    if (use_atlas) {
+        const int num_check_slots = triple ? 3 : 2;
+        const uint64_t cur_frame = tl.stats.frames;
+        if (bmode == BatchMode::Dxt5Atlas) {
+            if (!tl.dxt5_atlas.ready && !tl.dxt5_atlas.disabled) {
+                tl.dxt5_atlas.EnsureInit(tl.active_tex_unit, tl.bound_tex_2d);
+            }
+            if (tl.dxt5_atlas.ready) {
+                for (int i = 0; i < num_check_slots; ++i) {
+                    const GLuint t = draw_tex[i];
+                    atlas_slots[i].eff_tex = t;
+                    if (t != 0 && !tl.dxt5_atlas.IsAtlasTex(t)) {
+                        v4::Dxt5AtlasEntry* ae = tl.dxt5_atlas.FindResident(t);
+                        if (ae != nullptr) {
+                            if (ae->generation == g_tex_tracking.GetTexGenLockFree(t)) {
+                                if (ae->last_used_frame != cur_frame) ae->last_used_frame = cur_frame;
+                                atlas_slots[i].eff_tex = tl.dxt5_atlas.pages[ae->page].gl_tex;
+                                atlas_slots[i].remap_uv = true;
+                                atlas_slots[i].is_hit = true;
+                                atlas_slots[i].u0 = ae->u0;
+                                atlas_slots[i].v0 = ae->v0;
+                                atlas_slots[i].du = ae->du;
+                                atlas_slots[i].dv = ae->dv;
+                                atlas_slots[i].min_u = ae->min_u;
+                                atlas_slots[i].max_u = ae->max_u;
+                                atlas_slots[i].min_v = ae->min_v;
+                                atlas_slots[i].max_v = ae->max_v;
+                            } else {
+                                tl.dxt5_atlas.InvalidateTexture(t);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (bmode == BatchMode::RtAtlas) {
+            if (tl.rt_atlas.ready) {
+                for (int i = 0; i < num_check_slots; ++i) {
+                    const GLuint t = draw_tex[i];
+                    atlas_slots[i].eff_tex = t;
+                    if (t != 0 && t != tl.rt_atlas.rt_tex) {
+                        v4::RtAtlasEntry* ae = tl.rt_atlas.FindResident(t);
+                        if (ae != nullptr) {
+                            if (ae->generation == g_tex_tracking.GetTexGenLockFree(t)) {
+                                if (ae->last_used_frame != cur_frame) ae->last_used_frame = cur_frame;
+                                atlas_slots[i].eff_tex = tl.rt_atlas.rt_tex;
+                                atlas_slots[i].remap_uv = true;
+                                atlas_slots[i].is_hit = true;
+                                atlas_slots[i].u0 = ae->u0;
+                                atlas_slots[i].v0 = ae->v0;
+                                atlas_slots[i].du = ae->du;
+                                atlas_slots[i].dv = ae->dv;
+                                atlas_slots[i].min_u = ae->min_u;
+                                atlas_slots[i].max_u = ae->max_u;
+                                atlas_slots[i].min_v = ae->min_v;
+                                atlas_slots[i].max_v = ae->max_v;
+                            } else {
+                                tl.rt_atlas.InvalidateTexture(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bool noted_os[3] = {false, false, false};
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!tl.batch_active) {
@@ -2060,6 +2393,9 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         }
 
         int local_slot[3] = {-1, -1, -1};
+        int local_atlas_slot[3] = {-1, -1, -1};
+        uint64_t draw_atlas_hits = 0;
+        uint64_t draw_atlas_misses = 0;
         bool tex_overflow = false;
 
         if (!is_skinned && mode == GL_TRIANGLE_STRIP && count == 4) {
@@ -2112,7 +2448,10 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                 if (use_multi_tex) {
                     const int os = (sampler_idx < 0.5f) ? 0
                                                         : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-                    out_s = static_cast<float>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
+                    out_s = static_cast<float>(ResolveTexAndUV(
+                        draw_tex, atlas_slots, use_atlas, bmode, os, max_slots,
+                        local_slot, local_atlas_slot, noted_os, u4[k], v4[k],
+                        draw_atlas_hits, draw_atlas_misses, tex_overflow));
                     if (tex_overflow) break;
                 }
                 s4_out[k] = out_s;
@@ -2183,19 +2522,23 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     const float raw_v = xyuv[3];
 
                     const float sampler_idx = FastSamplerIdx(raw_u);
-                    const float u = raw_u - 2.0f * sampler_idx;
+                    float u = raw_u - 2.0f * sampler_idx;
+                    float v = raw_v;
                     float out_s = sampler_idx;
                     if (use_multi_tex) {
                         const int os = (sampler_idx < 0.5f) ? 0
                                                             : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-                        out_s = static_cast<float>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
+                        out_s = static_cast<float>(ResolveTexAndUV(
+                            draw_tex, atlas_slots, use_atlas, bmode, os, max_slots,
+                            local_slot, local_atlas_slot, noted_os, u, v,
+                            draw_atlas_hits, draw_atlas_misses, tex_overflow));
                         if (tex_overflow) break;
                     }
                     dst_v[i] = BatchVertex{
                         mw0 * px + mw4 * py + mw12,
                         mw1 * px + mw5 * py + mw13,
                         mw2 * px + mw6 * py + mw14,
-                        u, raw_v, out_s, out_m
+                        u, v, out_s, out_m
                     };
                 }
             } else {
@@ -2219,17 +2562,19 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     const float raw_v = xyuv[3];
 
                     const float sampler_idx = FastSamplerIdx(raw_u);
-                    const float u = raw_u - 2.0f * sampler_idx;
+                    float u = raw_u - 2.0f * sampler_idx;
+                    const float bone_idx_f = std::floor((raw_v + 0.5f) * 0.5f);
+                    float v = raw_v - 2.0f * bone_idx_f;
                     float out_s = sampler_idx;
                     if (use_multi_tex) {
                         const int os = (sampler_idx < 0.5f) ? 0
                                                             : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-                        out_s = static_cast<float>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
+                        out_s = static_cast<float>(ResolveTexAndUV(
+                            draw_tex, atlas_slots, use_atlas, bmode, os, max_slots,
+                            local_slot, local_atlas_slot, noted_os, u, v,
+                            draw_atlas_hits, draw_atlas_misses, tex_overflow));
                         if (tex_overflow) break;
                     }
-
-                    const float bone_idx_f = std::floor((raw_v + 0.5f) * 0.5f);
-                    const float v = raw_v - 2.0f * bone_idx_f;
                     int bi = static_cast<int>(bone_idx_f);
                     if (bi < 0) bi = 0;
                     if (bi > 31) bi = 31;
@@ -2285,6 +2630,43 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
 
             size_t v_cnt = saved_verts;
             size_t i_cnt = saved_indices;
+
+            if (elem_size == 2 && !is_skinned && use_multi_tex) {
+                const uint16_t* idx16 = reinterpret_cast<const uint16_t*>(raw_idx);
+                if (mode == GL_TRIANGLES) {
+                    if (use_atlas) {
+                        PackIndexed16NonSkinned<true, false>(
+                            idx16, count, raw_verts_base, vbo_avail_bytes, stride,
+                            ps->matrix_w, triple, max_slots, bmode, out_m,
+                            draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
+                            cur_gen, v_base, i_base, v_cnt, i_cnt,
+                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
+                    } else {
+                        PackIndexed16NonSkinned<false, false>(
+                            idx16, count, raw_verts_base, vbo_avail_bytes, stride,
+                            ps->matrix_w, triple, max_slots, bmode, out_m,
+                            draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
+                            cur_gen, v_base, i_base, v_cnt, i_cnt,
+                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
+                    }
+                } else {
+                    if (use_atlas) {
+                        PackIndexed16NonSkinned<true, true>(
+                            idx16, count, raw_verts_base, vbo_avail_bytes, stride,
+                            ps->matrix_w, triple, max_slots, bmode, out_m,
+                            draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
+                            cur_gen, v_base, i_base, v_cnt, i_cnt,
+                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
+                    } else {
+                        PackIndexed16NonSkinned<false, true>(
+                            idx16, count, raw_verts_base, vbo_avail_bytes, stride,
+                            ps->matrix_w, triple, max_slots, bmode, out_m,
+                            draw_tex, atlas_slots, local_slot, local_atlas_slot, noted_os,
+                            cur_gen, v_base, i_base, v_cnt, i_cnt,
+                            draw_atlas_hits, draw_atlas_misses, tex_overflow);
+                    }
+                }
+            } else {
             const float* mw = ps->matrix_w;
             const float mw0 = mw[0], mw1 = mw[1], mw2 = mw[2];
             const float mw4 = mw[4], mw5 = mw[5], mw6 = mw[6];
@@ -2316,16 +2698,8 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                 const float raw_v = xyuv[3];
 
                 const float sampler_idx = FastSamplerIdx(raw_u);
-                const float u = raw_u - 2.0f * sampler_idx;
+                float u = raw_u - 2.0f * sampler_idx;
                 float v = raw_v;
-
-                float out_s = sampler_idx;
-                if (use_multi_tex) {
-                    const int os = (sampler_idx < 0.5f) ? 0
-                                                        : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
-                    out_s = static_cast<float>(ResolveTexSlot(draw_tex, os, max_slots, local_slot, tex_overflow));
-                    if (tex_overflow) return 0;
-                }
 
                 float wx = 0.0f, wy = 0.0f, wz = 0.0f;
                 if (is_skinned) {
@@ -2347,6 +2721,17 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     wx = mw0 * px + mw4 * py + mw12;
                     wy = mw1 * px + mw5 * py + mw13;
                     wz = mw2 * px + mw6 * py + mw14;
+                }
+
+                float out_s = sampler_idx;
+                if (use_multi_tex) {
+                    const int os = (sampler_idx < 0.5f) ? 0
+                                                        : ((triple && sampler_idx >= 1.5f) ? 2 : 1);
+                    out_s = static_cast<float>(ResolveTexAndUV(
+                        draw_tex, atlas_slots, use_atlas, bmode, os, max_slots,
+                        local_slot, local_atlas_slot, noted_os, u, v,
+                        draw_atlas_hits, draw_atlas_misses, tex_overflow));
+                    if (tex_overflow) return 0;
                 }
 
                 const uint16_t dst_idx = static_cast<uint16_t>(v_cnt);
@@ -2416,6 +2801,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
                     }
                 }
             }
+            } // end fallback indexed path
 
             if (!tex_overflow) {
                 tl.verts_count = v_cnt;
@@ -2435,6 +2821,8 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         }
 
         tl.stats.batched_draws_in++;
+        tl.stats.atlas_hits += draw_atlas_hits;
+        tl.stats.atlas_misses += draw_atlas_misses;
         break;
     }
 
@@ -2461,8 +2849,9 @@ void Init() {
         RefreshProfileFromFile();
     }
     RefreshModeFromEnvOrFile();
-    LogMsg("[DSTBatch] V3-polish Initialized (mode=%s, multi-texture %d-slot + %d-mat batcher + deferred state, profile=%s)",
-           ModeName(static_cast<BatchMode>(g_batch_mode.load())), kMaxBatchTexSlots, kMaxBatchMatSlots,
+    tl.active_atlas_mode = static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed));
+    LogMsg("[DSTBatch] V3/V4 Unified Initialized (mode=%s, multi-texture %d-slot + %d-mat + hot-switch dxt5_atlas/rt_atlas, profile=%s)",
+           ModeName(tl.active_atlas_mode), kMaxBatchTexSlots, kMaxBatchMatSlots,
            g_profile_cpu.load(std::memory_order_relaxed) ? "on" : "off");
 }
 
@@ -2478,12 +2867,15 @@ void OnContextReset() {
     tl.indices_count = 0;
 
     tl.gl_res_initialized = false;
+    tl.use_dynamic_subdata = false;
     tl.batch_vao = 0;
     tl.batch_bind_vao_fn = nullptr;
     tl.batch_vbo = 0;
     tl.batch_ibo = 0;
     tl.batch_vbo_cap = 0;
     tl.batch_ibo_cap = 0;
+    tl.dxt5_atlas.ResetWithoutGL();
+    tl.rt_atlas.ResetWithoutGL();
     DrainRetiredBuffers(true);
 
     tl.active_tex_synced = false;
@@ -2519,15 +2911,80 @@ void OnEndOfFrame() {
     FlushBatch(FlushReason::EndOfFrame);
     DrainRetiredBuffers(false);
     tl.stats.frames++;
+    tl.stats.window_frames++;
     if (tl.stats.frames % 30 == 0) {
         RefreshModeFromEnvOrFile();
         RefreshProfileFromFile();
     }
+
+    const BatchMode cur_mode = static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed));
+    if (cur_mode != tl.active_atlas_mode) {
+        LogMsg("[DSTBatch] Hot switch: %s -> %s", ModeName(tl.active_atlas_mode), ModeName(cur_mode));
+        if (tl.active_atlas_mode == BatchMode::Dxt5Atlas) {
+            tl.dxt5_atlas.DestroyGL(tl.batch_unit_tex, kDedicatedTexSlots);
+        } else if (tl.active_atlas_mode == BatchMode::RtAtlas) {
+            tl.rt_atlas.DestroyGL(tl.batch_unit_tex, kDedicatedTexSlots);
+        }
+        tl.active_atlas_mode = cur_mode;
+    }
+
+    if (cur_mode == BatchMode::Dxt5Atlas) {
+        tl.dxt5_atlas.EndOfFrameMaintain(tl.stats.frames, g_tex_tracking, tl.active_tex_unit, tl.bound_tex_2d);
+    } else if (cur_mode == BatchMode::RtAtlas) {
+        ApplyDeferredStatesToGL();
+        SyncProgramToGL();
+        auto restore_vao0 = [&]() {
+            for (GLuint idx = 0; idx < 2; ++idx) {
+                const AttribDesc& a = tl.vao0.attribs[idx];
+                if (a.enabled) {
+                    real_glEnableVertexAttribArray(idx);
+                    real_glBindBuffer(GL_ARRAY_BUFFER, a.vbo);
+                    real_glVertexAttribPointer(idx, a.size, a.type, a.normalized, a.stride, a.ptr);
+                } else {
+                    real_glDisableVertexAttribArray(idx);
+                }
+            }
+            real_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tl.vao0.elem_buffer);
+        };
+        tl.rt_atlas.TickEndOfFrame(
+            tl.stats.frames, g_tex_tracking,
+            tl.batch_unit_tex, kDedicatedTexSlots,
+            tl.active_tex_unit, tl.bound_tex_2d,
+            tl.bound_vao, tl.bound_vbo, tl.bound_ibo, tl.gl_program,
+            restore_vao0);
+    }
+
     if (tl.stats.frames % 60 == 0) {
         auto now = std::chrono::steady_clock::now();
         double sec = std::chrono::duration<double>(now - tl.stats.window_start).count();
-        double fps = (sec > 0.0) ? (60.0 / sec) : 0.0;
-        const double f = 60.0;
+        const bool prof_on = g_profile_cpu.load(std::memory_order_relaxed);
+        if (!prof_on) {
+            if (sec >= 2.0) {
+                tl.stats.window_frames = 0;
+                tl.stats.total_gl_draws = 0;
+                tl.stats.anim_draws_in = 0;
+                tl.stats.pig_draws_in = 0;
+                tl.stats.batched_draws_in = 0;
+                tl.stats.pig_batches_out = 0;
+                tl.stats.pig_verts_out = 0;
+                tl.stats.total_batch_tex_slots = 0;
+                tl.stats.total_batch_mat_slots = 0;
+                tl.stats.atlas_hits = 0;
+                tl.stats.atlas_misses = 0;
+                tl.stats.suppressed_gl_calls = 0;
+                tl.stats.batch_cpu_ns = 0;
+                tl.stats.flush_cpu_ns = 0;
+                memset(tl.stats.kind_in, 0, sizeof(tl.stats.kind_in));
+                memset(tl.stats.flush_reasons, 0, sizeof(tl.stats.flush_reasons));
+                tl.stats.window_start = now;
+            }
+            return;
+        }
+        if (sec < 2.0) {
+            return;
+        }
+        const double f = (tl.stats.window_frames > 0) ? static_cast<double>(tl.stats.window_frames) : 1.0;
+        const double fps = (sec > 0.0) ? (f / sec) : 0.0;
         const uint64_t saved = (tl.stats.batched_draws_in >= tl.stats.pig_batches_out)
                                    ? (tl.stats.batched_draws_in - tl.stats.pig_batches_out)
                                    : 0;
@@ -2540,14 +2997,34 @@ void OnEndOfFrame() {
         const double avg_mat = (tl.stats.pig_batches_out > 0)
                                    ? (static_cast<double>(tl.stats.total_batch_mat_slots) / tl.stats.pig_batches_out)
                                    : 0.0;
-        const bool prof_on = g_profile_cpu.load(std::memory_order_relaxed);
-        const uint64_t total_cpu_ns = tl.stats.flush_cpu_ns + (prof_on ? tl.stats.batch_cpu_ns : 0);
+        const uint64_t total_cpu_ns = tl.stats.flush_cpu_ns + tl.stats.batch_cpu_ns;
         const auto* fr = tl.stats.flush_reasons;
+
+        char atlas_buf[160] = {};
+        const uint64_t atlas_total = tl.stats.atlas_hits + tl.stats.atlas_misses;
+        const double hit_pct = (atlas_total > 0)
+                                   ? (100.0 * static_cast<double>(tl.stats.atlas_hits) / static_cast<double>(atlas_total))
+                                   : 0.0;
+        if (cur_mode == BatchMode::Dxt5Atlas) {
+            std::snprintf(atlas_buf, sizeof(atlas_buf),
+                          " | dxt5(res=%zu,hit=%.1f%%,up=%llu,ev=%llu)",
+                          tl.dxt5_atlas.residents.size(), hit_pct,
+                          static_cast<unsigned long long>(tl.dxt5_atlas.total_uploads),
+                          static_cast<unsigned long long>(tl.dxt5_atlas.total_evictions));
+        } else if (cur_mode == BatchMode::RtAtlas) {
+            std::snprintf(atlas_buf, sizeof(atlas_buf),
+                          " | rt(res=%zu,%d/%dt,hit=%.1f%%,blits=%llu,ev=%llu)",
+                          tl.rt_atlas.residents.size(), tl.rt_atlas.tiles_used,
+                          tl.rt_atlas.grid_dim * tl.rt_atlas.grid_dim, hit_pct,
+                          static_cast<unsigned long long>(tl.rt_atlas.total_blits),
+                          static_cast<unsigned long long>(tl.rt_atlas.total_evicts));
+        }
+
         LogMsg("[DSTBatch] mode=%s | FPS=%.1f | total_draws/f=%.1f | anim_in/f=%.1f "
-               "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f | "
+               "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f%s | "
                "suppressed_gl/f=%.1f | batch_cpu_ms/f=%.3f | flush_ms/f=%.3f | avg_verts=%.1f | "
                "flushes(prog=%.0f,tex=%.0f,pv=%.0f,col=%.0f,par=%.0f,cap=%.0f,st=%.0f,oth=%.0f,eof=%.0f)",
-               ModeName(static_cast<BatchMode>(g_batch_mode.load())),
+               ModeName(cur_mode),
                fps,
                tl.stats.total_gl_draws / f,
                tl.stats.anim_draws_in / f,
@@ -2560,6 +3037,7 @@ void OnEndOfFrame() {
                saved / f,
                avg_tex,
                avg_mat,
+               atlas_buf,
                tl.stats.suppressed_gl_calls / f,
                (total_cpu_ns / 1000000.0) / f,
                (tl.stats.flush_cpu_ns / 1000000.0) / f,
@@ -2567,6 +3045,7 @@ void OnEndOfFrame() {
                fr[0] / f, fr[1] / f, fr[2] / f, fr[3] / f, fr[4] / f,
                fr[5] / f, fr[6] / f, fr[7] / f, fr[8] / f);
 
+        tl.stats.window_frames = 0;
         tl.stats.total_gl_draws = 0;
         tl.stats.anim_draws_in = 0;
         tl.stats.pig_draws_in = 0;
@@ -2575,6 +3054,8 @@ void OnEndOfFrame() {
         tl.stats.pig_verts_out = 0;
         tl.stats.total_batch_tex_slots = 0;
         tl.stats.total_batch_mat_slots = 0;
+        tl.stats.atlas_hits = 0;
+        tl.stats.atlas_misses = 0;
         tl.stats.suppressed_gl_calls = 0;
         tl.stats.batch_cpu_ns = 0;
         tl.stats.flush_cpu_ns = 0;
@@ -2623,15 +3104,19 @@ void DST_GL_APIENTRY Hook_glDeleteTextures(GLsizei n, const GLuint* textures) {
     FlushBatch(FlushReason::StateChange);
     if (textures && n > 0) {
         for (GLsizei i = 0; i < n; ++i) {
-            MarkPigmanTex(textures[i], false);
+            const GLuint t = textures[i];
+            MarkPigmanTex(t, false);
+            tl.dxt5_atlas.InvalidateTexture(t);
+            tl.rt_atlas.InvalidateTexture(t);
+            g_tex_tracking.OnDeleteTexture(t);
             for (int u = 0; u < 16; ++u) {
-                if (tl.bound_tex_2d[u] == textures[i]) {
+                if (tl.bound_tex_2d[u] == t) {
                     tl.bound_tex_2d[u] = 0;
                     tl.tex_synced[u] = false;
                 }
             }
             for (int s = 0; s < kDedicatedTexSlots; ++s) {
-                if (tl.batch_unit_tex[s] == textures[i]) {
+                if (tl.batch_unit_tex[s] == t) {
                     tl.batch_unit_tex[s] = 0;
                 }
             }
@@ -2643,6 +3128,14 @@ void DST_GL_APIENTRY Hook_glDeleteTextures(GLsizei n, const GLuint* textures) {
 void DST_GL_APIENTRY Hook_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
+    if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
+        const GLuint tex = tl.bound_tex_2d[tl.active_tex_unit];
+        if (tex != 0) {
+            tl.dxt5_atlas.InvalidateTexture(tex);
+            tl.rt_atlas.InvalidateTexture(tex);
+            g_tex_tracking.OnTexImage2D(tex, level, width, height, pixels != nullptr);
+        }
+    }
     real_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
 }
 
@@ -2650,7 +3143,16 @@ void DST_GL_APIENTRY Hook_glCompressedTexImage2D(GLenum target, GLint level, GLe
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
-        CheckAndTagPigmanMip(tl.bound_tex_2d[tl.active_tex_unit], width, height, imageSize, data);
+        const GLuint tex = tl.bound_tex_2d[tl.active_tex_unit];
+        CheckAndTagPigmanMip(tex, width, height, imageSize, data);
+        if (tex != 0) {
+            const bool was_dxt5_res = (tl.dxt5_atlas.FindResident(tex) != nullptr);
+            if (level == 0 || was_dxt5_res) {
+                tl.dxt5_atlas.InvalidateTexture(tex);
+            }
+            tl.rt_atlas.InvalidateTexture(tex);
+            g_tex_tracking.OnCompressedTexImage2D(tex, level, internalformat, width, height, imageSize, data, was_dxt5_res);
+        }
     }
     if (real_glCompressedTexImage2D) {
         real_glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
@@ -2660,8 +3162,20 @@ void DST_GL_APIENTRY Hook_glCompressedTexImage2D(GLenum target, GLint level, GLe
 void DST_GL_APIENTRY Hook_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid* data) {
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
-    if (target == GL_TEXTURE_2D && xoffset == 0 && yoffset == 0 && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
-        CheckAndTagPigmanMip(tl.bound_tex_2d[tl.active_tex_unit], width, height, imageSize, data);
+    if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
+        const GLuint tex = tl.bound_tex_2d[tl.active_tex_unit];
+        if (xoffset == 0 && yoffset == 0) {
+            CheckAndTagPigmanMip(tex, width, height, imageSize, data);
+        }
+        if (tex != 0 && !tl.dxt5_atlas.IsAtlasTex(tex)) {
+            const bool was_dxt5_res = (tl.dxt5_atlas.FindResident(tex) != nullptr);
+            g_tex_tracking.OnCompressedTexSubImage2D(
+                tex, level, xoffset, yoffset, width, height, format, imageSize, data, was_dxt5_res);
+            if (level == 0 || was_dxt5_res || xoffset != 0 || yoffset != 0) {
+                tl.dxt5_atlas.InvalidateTexture(tex);
+            }
+            tl.rt_atlas.InvalidateTexture(tex);
+        }
     }
     if (real_glCompressedTexSubImage2D) {
         real_glCompressedTexSubImage2D(target, level, xoffset, yoffset, width, height, format, imageSize, data);
@@ -2671,6 +3185,14 @@ void DST_GL_APIENTRY Hook_glCompressedTexSubImage2D(GLenum target, GLint level, 
 void DST_GL_APIENTRY Hook_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
+    if (target == GL_TEXTURE_2D && tl.active_tex_unit >= 0 && tl.active_tex_unit < 16) {
+        const GLuint tex = tl.bound_tex_2d[tl.active_tex_unit];
+        if (tex != 0) {
+            tl.dxt5_atlas.InvalidateTexture(tex);
+            tl.rt_atlas.InvalidateTexture(tex);
+            g_tex_tracking.OnTexSubImage2D(tex, level, width, height);
+        }
+    }
     real_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
 }
 
@@ -3150,6 +3672,22 @@ void DST_GL_APIENTRY Hook_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
             }
             if (tl.bound_vbo == id) { tl.bound_vbo = 0; tl.vbo_synced = false; }
             if (tl.bound_ibo == id) { tl.bound_ibo = 0; tl.ibo_synced = false; }
+            auto invalidate_vao = [id](VAOState& vs) {
+                if (vs.elem_buffer == id) {
+                    vs.elem_buffer = 0;
+                    vs.elem_synced = false;
+                }
+                for (int k = 0; k < 16; ++k) {
+                    if (vs.attribs[k].vbo == id) {
+                        vs.attribs[k].vbo = 0;
+                        vs.attribs[k].ptr_synced = false;
+                    }
+                }
+            };
+            invalidate_vao(tl.vao0);
+            for (auto& kv : tl.vaos) {
+                invalidate_vao(kv.second);
+            }
         }
     }
     if (real_glDeleteBuffers) real_glDeleteBuffers(n, buffers);
@@ -3423,6 +3961,19 @@ void DST_GL_APIENTRY Hook_glBindFramebuffer(GLenum target, GLuint framebuffer) {
     dst::host::EnsureInitFast();
     FlushBatch(FlushReason::StateChange);
     if (real_glBindFramebuffer) real_glBindFramebuffer(target, framebuffer);
+}
+
+void DST_GL_APIENTRY Hook_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    dst::host::EnsureInitFast();
+    FlushBatch(FlushReason::StateChange);
+    if (textarget == GL_TEXTURE_2D && texture != 0) {
+        tl.dxt5_atlas.InvalidateTexture(texture);
+        tl.rt_atlas.InvalidateTexture(texture);
+        g_tex_tracking.OnFramebufferTexture2D(texture);
+    }
+    if (real_glFramebufferTexture2D) {
+        real_glFramebufferTexture2D(target, attachment, textarget, texture, level);
+    }
 }
 
 void DST_GL_APIENTRY Hook_glFinish(void) {

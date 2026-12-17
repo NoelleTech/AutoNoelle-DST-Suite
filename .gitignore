@@ -3,5 +3,6 @@ build_*/
 *.o
 *.dylib
 *.dll
+*.dll.pkg
 *.exe
 .DS_Store

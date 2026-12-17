@@ -89,6 +89,9 @@ inline void DST_GL_APIENTRY Hook_glClear(GLbitfield mask) { dst::batch::Hook_glC
 inline void DST_GL_APIENTRY Hook_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) { dst::batch::Hook_glScissor(x, y, width, height); }
 inline void DST_GL_APIENTRY Hook_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) { dst::batch::Hook_glViewport(x, y, width, height); }
 inline void DST_GL_APIENTRY Hook_glBindFramebuffer(GLenum target, GLuint framebuffer) { dst::batch::Hook_glBindFramebuffer(target, framebuffer); }
+inline void DST_GL_APIENTRY Hook_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    dst::batch::Hook_glFramebufferTexture2D(target, attachment, textarget, texture, level);
+}
 inline void DST_GL_APIENTRY Hook_glFinish(void) { dst::batch::Hook_glFinish(); }
 inline void DST_GL_APIENTRY Hook_glFlush(void) { dst::batch::Hook_glFlush(); }
 inline void DST_GL_APIENTRY Hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {

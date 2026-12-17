@@ -4,8 +4,10 @@
 #include "../host.h"
 #include "../../patch/registry.h"
 #include "../../patch/fps_unlock/fps_unlock_patch.h"
+#include "pe_iat_util.h"
 
 #include <atomic>
+#include <cstring>
 #include <cwchar>
 #include <mutex>
 #include <type_traits>
@@ -25,6 +27,7 @@ PFN_glEnableVertexAttribArray real_glEnableVertexAttribArray = nullptr;
 PFN_glDisableVertexAttribArray real_glDisableVertexAttribArray = nullptr;
 PFN_glBindVertexArray real_glBindVertexArray = nullptr;
 PFN_glGenVertexArrays real_glGenVertexArrays = nullptr;
+PFN_glDeleteVertexArrays real_glDeleteVertexArrays = nullptr;
 PFN_glGenVertexArraysAPPLE real_glGenVertexArraysAPPLE = nullptr;
 PFN_glBindVertexArrayAPPLE real_glBindVertexArrayAPPLE = nullptr;
 PFN_glUseProgram real_glUseProgram = nullptr;
@@ -57,6 +60,11 @@ PFN_glActiveTexture real_glActiveTexture = nullptr;
 PFN_glCompressedTexImage2D real_glCompressedTexImage2D = nullptr;
 PFN_glCompressedTexSubImage2D real_glCompressedTexSubImage2D = nullptr;
 PFN_glBindFramebuffer real_glBindFramebuffer = nullptr;
+PFN_glGenFramebuffers real_glGenFramebuffers = nullptr;
+PFN_glDeleteFramebuffers real_glDeleteFramebuffers = nullptr;
+PFN_glFramebufferTexture2D real_glFramebufferTexture2D = nullptr;
+PFN_glCheckFramebufferStatus real_glCheckFramebufferStatus = nullptr;
+PFN_glGenerateMipmap real_glGenerateMipmap = nullptr;
 PFN_glBlendFuncSeparate real_glBlendFuncSeparate = nullptr;
 
 // GL 1.1 / ES 2.0 core function pointers (18)
@@ -78,6 +86,15 @@ PFN_glFlush real_glFlush = nullptr;
 PFN_glDrawElements real_glDrawElements = nullptr;
 PFN_glDrawArrays real_glDrawArrays = nullptr;
 PFN_glGetString real_glGetString = nullptr;
+PFN_glGetIntegerv real_glGetIntegerv = nullptr;
+PFN_glGenTextures real_glGenTextures = nullptr;
+PFN_glTexParameteri real_glTexParameteri = nullptr;
+PFN_glGetTexParameteriv real_glGetTexParameteriv = nullptr;
+PFN_glGetError real_glGetError = nullptr;
+PFN_glGetFloatv real_glGetFloatv = nullptr;
+PFN_glGetBooleanv real_glGetBooleanv = nullptr;
+PFN_glIsEnabled real_glIsEnabled = nullptr;
+PFN_glClearColor real_glClearColor = nullptr;
 
 } // namespace dst::gl
 
@@ -87,35 +104,25 @@ HINSTANCE g_self_module = nullptr;
 HMODULE g_real_gles = nullptr;
 std::mutex g_load_mutex;
 std::atomic<bool> g_gles_loaded{false};
+std::atomic<uint32_t> g_gles_backend_gen{1};
 
-void LoadRealGles() {
-    if (g_gles_loaded.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(g_load_mutex);
-    if (g_gles_loaded.load(std::memory_order_relaxed)) return;
-
-    wchar_t path[MAX_PATH * 2] = {};
-    DWORD len = GetModuleFileNameW(g_self_module, path, static_cast<DWORD>((sizeof(path) / sizeof(path[0])) - 32));
-    if (len > 0) {
-        wchar_t* slash = std::wcsrchr(path, L'\\');
-        if (!slash) slash = std::wcsrchr(path, L'/');
-        if (slash) {
-            std::wcscpy(slash + 1, L"libGLESv2_orig.dll");
-            g_real_gles = LoadLibraryW(path);
-        }
-    }
-    if (!g_real_gles) {
-        g_real_gles = LoadLibraryW(L"libGLESv2_orig.dll");
-    }
-    if (!g_real_gles) return;
+void ResolveGlesFunctionsLocked(HMODULE mod) {
+    if (!mod) return;
 
     auto resolve = [&](auto& out, const char* name) {
         out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(
-            reinterpret_cast<void*>(GetProcAddress(g_real_gles, name)));
+            reinterpret_cast<void*>(GetProcAddress(mod, name)));
+    };
+    auto resolve_fallback = [&](auto& out, const char* primary, const char* fallback) {
+        resolve(out, primary);
+        if (!out && fallback) {
+            resolve(out, fallback);
+        }
     };
 
     using namespace dst::gl;
-    resolve(real_glMapBuffer, "glMapBufferOES");
-    resolve(real_glUnmapBuffer, "glUnmapBufferOES");
+    resolve_fallback(real_glMapBuffer, "glMapBufferOES", "glMapBuffer");
+    resolve_fallback(real_glUnmapBuffer, "glUnmapBufferOES", "glUnmapBuffer");
     resolve(real_glBindBuffer, "glBindBuffer");
     resolve(real_glBufferData, "glBufferData");
     resolve(real_glBufferSubData, "glBufferSubData");
@@ -124,8 +131,9 @@ void LoadRealGles() {
     resolve(real_glVertexAttribPointer, "glVertexAttribPointer");
     resolve(real_glEnableVertexAttribArray, "glEnableVertexAttribArray");
     resolve(real_glDisableVertexAttribArray, "glDisableVertexAttribArray");
-    resolve(real_glBindVertexArray, "glBindVertexArrayOES");
-    resolve(real_glGenVertexArrays, "glGenVertexArraysOES");
+    resolve_fallback(real_glBindVertexArray, "glBindVertexArrayOES", "glBindVertexArray");
+    resolve_fallback(real_glGenVertexArrays, "glGenVertexArraysOES", "glGenVertexArrays");
+    resolve_fallback(real_glDeleteVertexArrays, "glDeleteVertexArraysOES", "glDeleteVertexArrays");
     resolve(real_glUseProgram, "glUseProgram");
     resolve(real_glCreateShader, "glCreateShader");
     resolve(real_glShaderSource, "glShaderSource");
@@ -156,6 +164,11 @@ void LoadRealGles() {
     resolve(real_glCompressedTexImage2D, "glCompressedTexImage2D");
     resolve(real_glCompressedTexSubImage2D, "glCompressedTexSubImage2D");
     resolve(real_glBindFramebuffer, "glBindFramebuffer");
+    resolve(real_glGenFramebuffers, "glGenFramebuffers");
+    resolve(real_glDeleteFramebuffers, "glDeleteFramebuffers");
+    resolve(real_glFramebufferTexture2D, "glFramebufferTexture2D");
+    resolve(real_glCheckFramebufferStatus, "glCheckFramebufferStatus");
+    resolve(real_glGenerateMipmap, "glGenerateMipmap");
     resolve(real_glBlendFuncSeparate, "glBlendFuncSeparate");
 
     resolve(real_glBindTexture, "glBindTexture");
@@ -176,7 +189,48 @@ void LoadRealGles() {
     resolve(real_glDrawElements, "glDrawElements");
     resolve(real_glDrawArrays, "glDrawArrays");
     resolve(real_glGetString, "glGetString");
+    resolve(real_glGetIntegerv, "glGetIntegerv");
+    resolve(real_glGenTextures, "glGenTextures");
+    resolve(real_glTexParameteri, "glTexParameteri");
+    resolve(real_glGetTexParameteriv, "glGetTexParameteriv");
+    resolve(real_glGetError, "glGetError");
+    resolve(real_glGetFloatv, "glGetFloatv");
+    resolve(real_glGetBooleanv, "glGetBooleanv");
+    resolve(real_glIsEnabled, "glIsEnabled");
+    resolve(real_glClearColor, "glClearColor");
+}
 
+void LoadRealGles() {
+    if (g_gles_loaded.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_load_mutex);
+    if (g_gles_loaded.load(std::memory_order_relaxed)) return;
+
+    g_real_gles = GetModuleHandleW(L"libGLESv2_orig.dll");
+    if (!g_real_gles) {
+        HMODULE self = g_self_module;
+        if (!self) {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&LoadRealGles),
+                &self);
+        }
+        wchar_t path[MAX_PATH * 2] = {};
+        DWORD len = GetModuleFileNameW(self, path, static_cast<DWORD>((sizeof(path) / sizeof(path[0])) - 32));
+        if (len > 0) {
+            wchar_t* slash = std::wcsrchr(path, L'\\');
+            if (!slash) slash = std::wcsrchr(path, L'/');
+            if (slash) {
+                std::wcscpy(slash + 1, L"libGLESv2_orig.dll");
+                g_real_gles = LoadLibraryW(path);
+            }
+        }
+    }
+    if (!g_real_gles) {
+        g_real_gles = LoadLibraryW(L"libGLESv2_orig.dll");
+    }
+    if (!g_real_gles) return;
+
+    ResolveGlesFunctionsLocked(g_real_gles);
     g_gles_loaded.store(true, std::memory_order_release);
 }
 
@@ -184,6 +238,11 @@ inline void EnsureReadyFast() {
     if (!g_gles_loaded.load(std::memory_order_acquire)) {
         dst::host::EnsureInit();
     }
+}
+
+FARPROC GetRealGlesSym(const char* name) {
+    LoadRealGles();
+    return g_real_gles ? GetProcAddress(g_real_gles, name) : nullptr;
 }
 
 } // namespace
@@ -209,7 +268,6 @@ extern "C" {
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self_module = hinst;
-        DisableThreadLibraryCalls(hinst);
     }
     return TRUE;
 }
@@ -241,6 +299,46 @@ void* APIENTRY dst_angle_lookup_proc(const char* name) {
 
 int APIENTRY dst_angle_get_desired_swap_interval() {
     return dst::fps::GetDesiredSwapInterval();
+}
+
+void APIENTRY dst_angle_switch_backend(HMODULE backend_gles, int egl_rebound_count) {
+    HMODULE self = g_self_module;
+    if (!self) {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&dst_angle_switch_backend),
+            &self);
+    }
+    if (!backend_gles || backend_gles == self) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_load_mutex);
+        g_real_gles = backend_gles;
+        ResolveGlesFunctionsLocked(backend_gles);
+        g_gles_backend_gen.fetch_add(1u, std::memory_order_acq_rel);
+        g_gles_loaded.store(true, std::memory_order_release);
+    }
+
+    int gles_rebound = 0;
+    if (HMODULE exe_mod = GetModuleHandleW(nullptr)) {
+        dst::win32::ForEachIatEntry(exe_mod, "libGLESv2.dll", self, [&](const char* name, void** slot) {
+            // Only re-patch functions we hook; unhooked GLES2 imports stay pointed directly
+            // at the sideloaded ds_GLESv2.dll (never falling back to libGLESv2_orig.dll).
+            if (void* hooked = dst::patches::LookupHookedGLProc(name)) {
+                if (dst::win32::WriteIatSlot(slot, hooked)) {
+                    ++gles_rebound;
+                }
+            }
+        });
+    }
+
+    dst::host::LogMsg(
+        "[DSTAngle] Attached to sideloaded ANGLE backend (ds_GLESv2=%p, rebound %d EGL + %d GLES2 IAT slots)",
+        reinterpret_cast<void*>(backend_gles),
+        egl_rebound_count,
+        gles_rebound);
 }
 
 // -----------------------------------------------------------------------------
@@ -392,6 +490,11 @@ void APIENTRY proxy_glFlush(void) {
     dst::patches::Hook_glFlush();
 }
 
+void APIENTRY proxy_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    EnsureReadyFast();
+    dst::patches::Hook_glFramebufferTexture2D(target, attachment, textarget, texture, level);
+}
+
 GLint APIENTRY proxy_glGetAttribLocation(GLuint program, const GLchar* name) {
     EnsureReadyFast();
     return dst::patches::Hook_glGetAttribLocation(program, name);
@@ -491,6 +594,55 @@ void APIENTRY proxy_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) 
     EnsureReadyFast();
     dst::patches::Hook_glViewport(x, y, width, height);
 }
+
+// -----------------------------------------------------------------------------
+// Non-forwarded GLES2 / ANGLE / EXT / NV / OES Wrappers (121)
+// Real code exports (not PE forwarder strings) so DontStarveLuaJit2's
+// module_enumerate_exports sees every ordinal export when rebinding IAT.
+// -----------------------------------------------------------------------------
+
+#define GLES_FWD_VOID(name, params, args) \
+    void APIENTRY fwd_##name params { \
+        using Fn = void (APIENTRY*) params; \
+        static std::atomic<uint32_t> cached_gen{0}; \
+        static std::atomic<Fn> cached_fn{nullptr}; \
+        const uint32_t cur_gen = g_gles_backend_gen.load(std::memory_order_acquire); \
+        Fn fn = (cached_gen.load(std::memory_order_acquire) == cur_gen) \
+                    ? cached_fn.load(std::memory_order_acquire) \
+                    : nullptr; \
+        if (!fn) { \
+            fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetRealGlesSym(#name))); \
+            if (fn) { \
+                cached_fn.store(fn, std::memory_order_release); \
+                cached_gen.store(cur_gen, std::memory_order_release); \
+            } \
+        } \
+        if (fn) fn args; \
+    }
+
+#define GLES_FWD_RET(ret_type, name, params, args, fallback_ret) \
+    ret_type APIENTRY fwd_##name params { \
+        using Fn = ret_type (APIENTRY*) params; \
+        static std::atomic<uint32_t> cached_gen{0}; \
+        static std::atomic<Fn> cached_fn{nullptr}; \
+        const uint32_t cur_gen = g_gles_backend_gen.load(std::memory_order_acquire); \
+        Fn fn = (cached_gen.load(std::memory_order_acquire) == cur_gen) \
+                    ? cached_fn.load(std::memory_order_acquire) \
+                    : nullptr; \
+        if (!fn) { \
+            fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetRealGlesSym(#name))); \
+            if (fn) { \
+                cached_fn.store(fn, std::memory_order_release); \
+                cached_gen.store(cur_gen, std::memory_order_release); \
+            } \
+        } \
+        return fn ? fn args : static_cast<ret_type>(fallback_ret); \
+    }
+
+#include "angle_gles2_forwards.inc"
+
+#undef GLES_FWD_VOID
+#undef GLES_FWD_RET
 
 } // extern "C"
 

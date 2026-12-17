@@ -1,0 +1,12 @@
+{
+  "id": "autonoelle.render_batch",
+  "native": {
+    "entry": "plugin_dst_batch",
+    "enabled_by": "EnableRenderBatch",
+    "requires": ["DS_LUAJIT_get_render_backend_name"]
+  },
+  "lua": {
+    "entry": "modmain.lua",
+    "requires": ["DS_LUAJIT_get_render_backend_name"]
+  }
+}

@@ -20,6 +20,7 @@
         #define WIN32_LEAN_AND_MEAN
     #endif
     #include <windows.h>
+    #include <cwchar>
 #else
     #include <dirent.h>
     #include <sys/stat.h>
@@ -33,6 +34,79 @@ std::once_flag g_init_once;
 std::mutex g_log_mutex;
 std::mutex g_status_mutex;
 FILE* g_log_file = nullptr;
+
+#if defined(_WIN32)
+std::wstring Utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), &out[0], n);
+    return out;
+}
+
+std::string WideToUtf8(const wchar_t* wide, int len = -1) {
+    if (!wide || (len == 0) || (len < 0 && !*wide)) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, wide, len, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, len, &out[0], n, nullptr, nullptr);
+    if (len < 0 && !out.empty() && out.back() == '\0') {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::FILE* OpenFileUtf8(const std::string& path, const wchar_t* wmode) {
+    const std::wstring wpath = Utf8ToWide(path);
+    if (wpath.empty()) return nullptr;
+    return _wfopen(wpath.c_str(), wmode);
+}
+
+std::string ResolveWindowsDocumentsDirUtf8() {
+    static std::once_flag docs_once;
+    static std::string cached_docs;
+    std::call_once(docs_once, []() {
+        HMODULE shell32 = GetModuleHandleW(L"shell32.dll");
+        if (!shell32) shell32 = LoadLibraryW(L"shell32.dll");
+        if (shell32) {
+            using PFN_SHGetKnownFolderPath = HRESULT (WINAPI*)(const GUID*, DWORD, HANDLE, PWSTR*);
+            using PFN_CoTaskMemFree = void (WINAPI*)(LPVOID);
+            auto pKnown = reinterpret_cast<PFN_SHGetKnownFolderPath>(
+                reinterpret_cast<void*>(GetProcAddress(shell32, "SHGetKnownFolderPath")));
+            HMODULE ole32 = GetModuleHandleW(L"ole32.dll");
+            if (!ole32) ole32 = LoadLibraryW(L"ole32.dll");
+            auto pFree = ole32 ? reinterpret_cast<PFN_CoTaskMemFree>(
+                reinterpret_cast<void*>(GetProcAddress(ole32, "CoTaskMemFree"))) : nullptr;
+            if (pKnown && pFree) {
+                // FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+                static const GUID kFolderIdDocuments = {
+                    0xFDD39AD0u, 0x238Fu, 0x46AFu,
+                    {0xADu, 0xB4u, 0x6Cu, 0x85u, 0x48u, 0x03u, 0x69u, 0xC7u}
+                };
+                PWSTR wide_path = nullptr;
+                if (SUCCEEDED(pKnown(&kFolderIdDocuments, 0, nullptr, &wide_path)) && wide_path) {
+                    cached_docs = WideToUtf8(wide_path);
+                    pFree(wide_path);
+                }
+            }
+            if (cached_docs.empty()) {
+                using PFN_SHGetFolderPathW = HRESULT (WINAPI*)(HWND, int, HANDLE, DWORD, LPWSTR);
+                auto pFolder = reinterpret_cast<PFN_SHGetFolderPathW>(
+                    reinterpret_cast<void*>(GetProcAddress(shell32, "SHGetFolderPathW")));
+                if (pFolder) {
+                    wchar_t buf[MAX_PATH * 2] = {};
+                    constexpr int kCsidlPersonal = 0x0005;
+                    if (SUCCEEDED(pFolder(nullptr, kCsidlPersonal, nullptr, 0, buf)) && buf[0] != L'\0') {
+                        cached_docs = WideToUtf8(buf);
+                    }
+                }
+            }
+        }
+    });
+    return cached_docs;
+}
+#endif
 
 std::string JoinPath(const std::string& dir, const std::string& child) {
     if (dir.empty()) return child;
@@ -50,7 +124,9 @@ std::string JoinPath(const std::string& dir, const std::string& child) {
 bool IsDirectory(const std::string& path) {
     if (path.empty()) return false;
 #if defined(_WIN32)
-    const DWORD attrs = GetFileAttributesA(path.c_str());
+    const std::wstring wpath = Utf8ToWide(path);
+    if (wpath.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(wpath.c_str());
     return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
 #else
     struct stat st{};
@@ -61,8 +137,10 @@ bool IsDirectory(const std::string& path) {
 bool GetFileMtimeSec(const std::string& path, int64_t& out_mtime) {
     if (path.empty()) return false;
 #if defined(_WIN32)
+    const std::wstring wpath = Utf8ToWide(path);
+    if (wpath.empty()) return false;
     WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fad)) {
+    if (!GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &fad)) {
         return false;
     }
     if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -99,17 +177,19 @@ std::vector<std::string> FindClientSaveDirs() {
     }
 
 #if defined(_WIN32)
-    WIN32_FIND_DATAA fd{};
-    HANDLE h = FindFirstFileA(JoinPath(data_dir, "*").c_str(), &fd);
+    const std::wstring wpattern = Utf8ToWide(JoinPath(data_dir, "*"));
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = wpattern.empty() ? INVALID_HANDLE_VALUE : FindFirstFileW(wpattern.c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
-            if (std::strcmp(fd.cFileName, ".") == 0 || std::strcmp(fd.cFileName, "..") == 0) continue;
-            const std::string candidate = JoinPath(JoinPath(data_dir, fd.cFileName), "client_save");
+            if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
+            const std::string child_utf8 = WideToUtf8(fd.cFileName);
+            const std::string candidate = JoinPath(JoinPath(data_dir, child_utf8), "client_save");
             if (IsDirectory(candidate)) {
                 dirs.push_back(candidate);
             }
-        } while (FindNextFileA(h, &fd));
+        } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
 #else
@@ -132,7 +212,11 @@ std::vector<std::string> FindClientSaveDirs() {
 
 bool ReadFileText(const std::string& path, std::string& out, size_t max_bytes = 4096) {
     out.clear();
+#if defined(_WIN32)
+    std::FILE* f = OpenFileUtf8(path, L"rb");
+#else
     std::FILE* f = std::fopen(path.c_str(), "rb");
+#endif
     if (!f) return false;
     char buf[512];
     while (out.size() < max_bytes) {
@@ -192,13 +276,15 @@ std::string SanitizeJsonToken(const char* raw, const char* fallback) {
 std::string GetEnv(const char* name) {
     if (!name || !*name) return {};
 #if defined(_WIN32)
-    DWORD len = GetEnvironmentVariableA(name, nullptr, 0);
+    const std::wstring wname = Utf8ToWide(name);
+    if (wname.empty()) return {};
+    DWORD len = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
     if (len == 0) return {};
-    std::string out(len, '\0');
-    DWORD written = GetEnvironmentVariableA(name, &out[0], len);
+    std::wstring wout(len, L'\0');
+    DWORD written = GetEnvironmentVariableW(wname.c_str(), &wout[0], len);
     if (written == 0) return {};
-    out.resize(written);
-    return out;
+    wout.resize(written);
+    return WideToUtf8(wout.data(), static_cast<int>(wout.size()));
 #else
     const char* val = std::getenv(name);
     return val ? std::string(val) : std::string();
@@ -207,9 +293,13 @@ std::string GetEnv(const char* name) {
 
 std::string GetDataDir() {
 #if defined(_WIN32)
+    std::string docs = ResolveWindowsDocumentsDirUtf8();
+    if (!docs.empty()) {
+        return JoinPath(docs, "Klei\\DoNotStarveTogether");
+    }
     std::string profile = GetEnv("USERPROFILE");
     if (!profile.empty()) {
-        return profile + "\\Documents\\Klei\\DoNotStarveTogether";
+        return JoinPath(profile, "Documents\\Klei\\DoNotStarveTogether");
     }
     std::string tmp = GetEnv("TEMP");
     if (!tmp.empty()) return tmp;
@@ -233,7 +323,11 @@ std::string GetDataFilePath(const char* filename) {
 void LogMsg(const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(g_log_mutex);
     if (!g_log_file) {
+#if defined(_WIN32)
+        g_log_file = OpenFileUtf8(GetDataFilePath("dst_batch_stats.log"), L"w");
+#else
         g_log_file = std::fopen(GetDataFilePath("dst_batch_stats.log").c_str(), "w");
+#endif
         if (!g_log_file) return;
     }
     va_list ap;
@@ -357,7 +451,11 @@ void WriteNativeStatus(const char* batch_mode,
     std::lock_guard<std::mutex> lk(g_status_mutex);
     for (const std::string& dir : dirs) {
         const std::string path = JoinPath(dir, "dst_native_status");
+#if defined(_WIN32)
+        std::FILE* f = OpenFileUtf8(path, L"wb");
+#else
         std::FILE* f = std::fopen(path.c_str(), "wb");
+#endif
         if (!f) continue;
         std::fwrite(payload, 1, len, f);
         std::fclose(f);

@@ -1,7 +1,9 @@
 #include "registry.h"
-#include "fps_unlock/fps_unlock_patch.h"
 #include "../platform/host.h"
+#if !defined(DST_BATCH_ONLY)
+#include "fps_unlock/fps_unlock_patch.h"
 #include "../platform/sidecar_loader.h"
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -26,55 +28,76 @@ std::chrono::steady_clock::time_point g_last_status_write{};
 
 void SyncNativeStatus(bool force) {
     const char* batch_mode = dst::batch::GetCurrentModeName();
+#if !defined(DST_BATCH_ONLY)
     const dst::sidecar::AnimInterpStatus anim = dst::sidecar::GetAnimInterpStatus();
     const dst::fps::FpsUnlockStatus fps = dst::fps::GetStatus();
+    const bool anim_requested = anim.requested;
+    const bool anim_loaded = anim.loaded;
+    const bool anim_failed = anim.failed;
+    const char* anim_reason = anim.reason;
+    const int fps_limit = fps.limit;
+    const bool fps_active = fps.active;
+    const char* fps_reason = fps.reason;
+#else
+    const bool anim_requested = false;
+    const bool anim_loaded = false;
+    const bool anim_failed = false;
+    const char* anim_reason = "disabled";
+    const int fps_limit = 60;
+    const bool fps_active = false;
+    const char* fps_reason = "disabled";
+#endif
     const std::string mode_str = batch_mode ? batch_mode : "";
-    const std::string reason_str = anim.reason ? anim.reason : "";
-    const std::string fps_reason_str = fps.reason ? fps.reason : "";
+    const std::string reason_str = anim_reason ? anim_reason : "";
+    const std::string fps_reason_str = fps_reason ? fps_reason : "";
 
     const bool changed =
         !g_status_initialized ||
         mode_str != g_last_batch_mode ||
-        anim.requested != g_last_anim_requested ||
-        anim.loaded != g_last_anim_loaded ||
-        anim.failed != g_last_anim_failed ||
+        anim_requested != g_last_anim_requested ||
+        anim_loaded != g_last_anim_loaded ||
+        anim_failed != g_last_anim_failed ||
         reason_str != g_last_anim_reason ||
-        fps.limit != g_last_fps_limit ||
-        fps.active != g_last_fps_active ||
+        fps_limit != g_last_fps_limit ||
+        fps_active != g_last_fps_active ||
         fps_reason_str != g_last_fps_reason;
 
     if (!force && !changed) return;
 
     g_status_initialized = true;
     g_last_batch_mode = mode_str;
-    g_last_anim_requested = anim.requested;
-    g_last_anim_loaded = anim.loaded;
-    g_last_anim_failed = anim.failed;
+    g_last_anim_requested = anim_requested;
+    g_last_anim_loaded = anim_loaded;
+    g_last_anim_failed = anim_failed;
     g_last_anim_reason = reason_str;
-    g_last_fps_limit = fps.limit;
-    g_last_fps_active = fps.active;
+    g_last_fps_limit = fps_limit;
+    g_last_fps_active = fps_active;
     g_last_fps_reason = fps_reason_str;
     g_last_status_write = std::chrono::steady_clock::now();
 
     dst::host::WriteNativeStatus(
         batch_mode,
-        anim.requested, anim.loaded, anim.failed, anim.reason,
-        fps.limit, fps.active, fps.reason);
+        anim_requested, anim_loaded, anim_failed, anim_reason,
+        fps_limit, fps_active, fps_reason);
 }
 
 } // namespace
 
 void OnInit() {
     dst::batch::Init();
+#if !defined(DST_BATCH_ONLY)
     dst::sidecar::Init();
     dst::fps::Init();
+#endif
     SyncNativeStatus(true);
 }
 
 void OnEndOfFrame() {
     dst::batch::OnEndOfFrame();
+#if !defined(DST_BATCH_ONLY)
     dst::sidecar::OnEndOfFrame();
     dst::fps::OnEndOfFrame();
+#endif
     const uint64_t frame = ++g_status_frame;
     if (frame % 30u == 0u) {
         const auto now = std::chrono::steady_clock::now();

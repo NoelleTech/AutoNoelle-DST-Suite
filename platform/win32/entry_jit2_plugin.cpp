@@ -3,7 +3,9 @@
 #include "../gl_api.h"
 #include "../host.h"
 #include "../../patch/registry.h"
+#if !defined(DST_BATCH_ONLY)
 #include "../../patch/fps_unlock/fps_unlock_patch.h"
+#endif
 #include "pe_iat_util.h"
 
 #include <atomic>
@@ -67,6 +69,13 @@ PFN_glFramebufferTexture2D real_glFramebufferTexture2D = nullptr;
 PFN_glCheckFramebufferStatus real_glCheckFramebufferStatus = nullptr;
 PFN_glGenerateMipmap real_glGenerateMipmap = nullptr;
 PFN_glBlendFuncSeparate real_glBlendFuncSeparate = nullptr;
+PFN_glMapBufferRange real_glMapBufferRange = nullptr;
+PFN_glGenSamplers real_glGenSamplers = nullptr;
+PFN_glDeleteSamplers real_glDeleteSamplers = nullptr;
+PFN_glBindSampler real_glBindSampler = nullptr;
+PFN_glSamplerParameteri real_glSamplerParameteri = nullptr;
+PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
+PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
 
 // GL 1.1 / ES 2.0 core function pointers (18)
 PFN_glBindTexture real_glBindTexture = nullptr;
@@ -244,6 +253,13 @@ void ResolveGlesFunctionsLocked(HMODULE mod) {
     resolve(real_glCheckFramebufferStatus, "glCheckFramebufferStatus");
     resolve(real_glGenerateMipmap, "glGenerateMipmap");
     resolve(real_glBlendFuncSeparate, "glBlendFuncSeparate");
+    resolve_fallback(real_glMapBufferRange, "glMapBufferRange", "glMapBufferRangeEXT");
+    resolve(real_glGenSamplers, "glGenSamplers");
+    resolve(real_glDeleteSamplers, "glDeleteSamplers");
+    resolve(real_glBindSampler, "glBindSampler");
+    resolve(real_glSamplerParameteri, "glSamplerParameteri");
+    resolve_fallback(real_glCompressedTexImage3D, "glCompressedTexImage3D", "glCompressedTexImage3DOES");
+    resolve_fallback(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DOES");
 
     resolve(real_glBindTexture, "glBindTexture");
     resolve(real_glDeleteTextures, "glDeleteTextures");
@@ -275,7 +291,9 @@ void ResolveGlesFunctionsLocked(HMODULE mod) {
 }
 
 EGLBoolean APIENTRY Hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface);
+#if !defined(DST_BATCH_ONLY)
 EGLBoolean APIENTRY Hook_eglSwapInterval(EGLDisplay dpy, EGLint interval);
+#endif
 EGLBoolean APIENTRY Hook_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx);
 EGLBoolean APIENTRY Hook_eglDestroyContext(EGLDisplay dpy, EGLContext ctx);
 EGLProc APIENTRY Hook_eglGetProcAddress(const char* procname);
@@ -283,7 +301,9 @@ EGLProc APIENTRY Hook_eglGetProcAddress(const char* procname);
 void* LookupHookedEglProc(const char* procname) {
     if (!procname) return nullptr;
     if (std::strcmp(procname, "eglSwapBuffers") == 0) return reinterpret_cast<void*>(&Hook_eglSwapBuffers);
+#if !defined(DST_BATCH_ONLY)
     if (std::strcmp(procname, "eglSwapInterval") == 0) return reinterpret_cast<void*>(&Hook_eglSwapInterval);
+#endif
     if (std::strcmp(procname, "eglMakeCurrent") == 0) return reinterpret_cast<void*>(&Hook_eglMakeCurrent);
     if (std::strcmp(procname, "eglDestroyContext") == 0) return reinterpret_cast<void*>(&Hook_eglDestroyContext);
     if (std::strcmp(procname, "eglGetProcAddress") == 0) return reinterpret_cast<void*>(&Hook_eglGetProcAddress);
@@ -293,6 +313,7 @@ void* LookupHookedEglProc(const char* procname) {
 EGLBoolean APIENTRY Hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     dst::host::EnsureInit();
     dst::patches::OnEndOfFrame();
+#if !defined(DST_BATCH_ONLY)
     if (real_eglSwapInterval) {
         const int desired = dst::fps::GetDesiredSwapInterval();
         const int effective = (desired >= 0) ? desired : g_game_requested_interval.load(std::memory_order_relaxed);
@@ -303,9 +324,11 @@ EGLBoolean APIENTRY Hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
             }
         }
     }
+#endif
     return real_eglSwapBuffers ? real_eglSwapBuffers(dpy, surface) : 0;
 }
 
+#if !defined(DST_BATCH_ONLY)
 EGLBoolean APIENTRY Hook_eglSwapInterval(EGLDisplay dpy, EGLint interval) {
     g_game_requested_interval.store(interval, std::memory_order_relaxed);
     const int desired = dst::fps::GetDesiredSwapInterval();
@@ -318,6 +341,7 @@ EGLBoolean APIENTRY Hook_eglSwapInterval(EGLDisplay dpy, EGLint interval) {
     }
     return ok;
 }
+#endif
 
 EGLBoolean APIENTRY Hook_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
     const EGLContext prev_ctx = g_active_ctx.load(std::memory_order_acquire);
@@ -404,9 +428,11 @@ bool AttachToActiveAngleBackend(const char* stage) {
         if (std::strcmp(name, "eglSwapBuffers") == 0) {
             if (usable_cur) next_swap = reinterpret_cast<PFN_eglSwapBuffers>(cur);
             if (dst::win32::WriteIatSlot(slot, reinterpret_cast<void*>(&Hook_eglSwapBuffers))) ++egl_hooked;
+#if !defined(DST_BATCH_ONLY)
         } else if (std::strcmp(name, "eglSwapInterval") == 0) {
             if (usable_cur) next_interval = reinterpret_cast<PFN_eglSwapInterval>(cur);
             if (dst::win32::WriteIatSlot(slot, reinterpret_cast<void*>(&Hook_eglSwapInterval))) ++egl_hooked;
+#endif
         } else if (std::strcmp(name, "eglMakeCurrent") == 0) {
             if (usable_cur) next_mc = reinterpret_cast<PFN_eglMakeCurrent>(cur);
             if (dst::win32::WriteIatSlot(slot, reinterpret_cast<void*>(&Hook_eglMakeCurrent))) ++egl_hooked;

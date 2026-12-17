@@ -12,6 +12,12 @@
 #include <mutex>
 #include <type_traits>
 
+#if defined(_MSC_VER) && defined(_M_IX86)
+    #define DST_X86_STDCALL_ALIAS(sym) __pragma(comment(linker, "/ALTERNATENAME:_" #sym "=" __FUNCDNAME__))
+#else
+    #define DST_X86_STDCALL_ALIAS(sym)
+#endif
+
 namespace dst::gl {
 
 // GL 1.2+ / ES 2.0 / ARB / EXT function pointers (45)
@@ -66,6 +72,13 @@ PFN_glFramebufferTexture2D real_glFramebufferTexture2D = nullptr;
 PFN_glCheckFramebufferStatus real_glCheckFramebufferStatus = nullptr;
 PFN_glGenerateMipmap real_glGenerateMipmap = nullptr;
 PFN_glBlendFuncSeparate real_glBlendFuncSeparate = nullptr;
+PFN_glMapBufferRange real_glMapBufferRange = nullptr;
+PFN_glGenSamplers real_glGenSamplers = nullptr;
+PFN_glDeleteSamplers real_glDeleteSamplers = nullptr;
+PFN_glBindSampler real_glBindSampler = nullptr;
+PFN_glSamplerParameteri real_glSamplerParameteri = nullptr;
+PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
+PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
 
 // GL 1.1 / ES 2.0 core function pointers (18)
 PFN_glBindTexture real_glBindTexture = nullptr;
@@ -170,6 +183,13 @@ void ResolveGlesFunctionsLocked(HMODULE mod) {
     resolve(real_glCheckFramebufferStatus, "glCheckFramebufferStatus");
     resolve(real_glGenerateMipmap, "glGenerateMipmap");
     resolve(real_glBlendFuncSeparate, "glBlendFuncSeparate");
+    resolve_fallback(real_glMapBufferRange, "glMapBufferRange", "glMapBufferRangeEXT");
+    resolve(real_glGenSamplers, "glGenSamplers");
+    resolve(real_glDeleteSamplers, "glDeleteSamplers");
+    resolve(real_glBindSampler, "glBindSampler");
+    resolve(real_glSamplerParameteri, "glSamplerParameteri");
+    resolve_fallback(real_glCompressedTexImage3D, "glCompressedTexImage3D", "glCompressedTexImage3DOES");
+    resolve_fallback(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DOES");
 
     resolve(real_glBindTexture, "glBindTexture");
     resolve(real_glDeleteTextures, "glDeleteTextures");
@@ -277,31 +297,37 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
 // -----------------------------------------------------------------------------
 
 void APIENTRY dst_angle_ensure_init() {
+    DST_X86_STDCALL_ALIAS(dst_angle_ensure_init);
     dst::host::EnsureInit();
     LoadRealGles();
 }
 
 void APIENTRY dst_angle_on_swap_buffers() {
+    DST_X86_STDCALL_ALIAS(dst_angle_on_swap_buffers);
     dst::host::EnsureInit();
     dst::patches::OnEndOfFrame();
 }
 
 void APIENTRY dst_angle_on_context_reset() {
+    DST_X86_STDCALL_ALIAS(dst_angle_on_context_reset);
     if (g_gles_loaded.load(std::memory_order_acquire)) {
         dst::patches::OnContextReset();
     }
 }
 
 void* APIENTRY dst_angle_lookup_proc(const char* name) {
+    DST_X86_STDCALL_ALIAS(dst_angle_lookup_proc);
     dst::host::EnsureInit();
     return dst::patches::LookupHookedGLProc(name);
 }
 
 int APIENTRY dst_angle_get_desired_swap_interval() {
+    DST_X86_STDCALL_ALIAS(dst_angle_get_desired_swap_interval);
     return dst::fps::GetDesiredSwapInterval();
 }
 
 void APIENTRY dst_angle_switch_backend(HMODULE backend_gles, int egl_rebound_count) {
+    DST_X86_STDCALL_ALIAS(dst_angle_switch_backend);
     HMODULE self = g_self_module;
     if (!self) {
         GetModuleHandleExW(
@@ -345,255 +371,73 @@ void APIENTRY dst_angle_switch_backend(HMODULE backend_gles, int egl_rebound_cou
 // Hooked OpenGL ES 2.0 Entry Points (49)
 // -----------------------------------------------------------------------------
 
-void APIENTRY proxy_glActiveTexture(GLenum texture) {
-    EnsureReadyFast();
-    dst::patches::Hook_glActiveTexture(texture);
-}
+#define GLES_PROXY_VOID(name, params, args) \
+    void APIENTRY proxy_##name params { \
+        DST_X86_STDCALL_ALIAS(proxy_##name); \
+        EnsureReadyFast(); \
+        dst::patches::Hook_##name args; \
+    }
 
-void APIENTRY proxy_glAttachShader(GLuint program, GLuint shader) {
-    EnsureReadyFast();
-    dst::patches::Hook_glAttachShader(program, shader);
-}
+#define GLES_PROXY_RET(ret_type, name, params, args) \
+    ret_type APIENTRY proxy_##name params { \
+        DST_X86_STDCALL_ALIAS(proxy_##name); \
+        EnsureReadyFast(); \
+        return dst::patches::Hook_##name args; \
+    }
 
-void APIENTRY proxy_glBindBuffer(GLenum target, GLuint buffer) {
-    EnsureReadyFast();
-    dst::patches::Hook_glBindBuffer(target, buffer);
-}
+GLES_PROXY_VOID(glActiveTexture, (GLenum texture), (texture))
+GLES_PROXY_VOID(glAttachShader, (GLuint program, GLuint shader), (program, shader))
+GLES_PROXY_VOID(glBindBuffer, (GLenum target, GLuint buffer), (target, buffer))
+GLES_PROXY_VOID(glBindFramebuffer, (GLenum target, GLuint framebuffer), (target, framebuffer))
+GLES_PROXY_VOID(glBindTexture, (GLenum target, GLuint texture), (target, texture))
+GLES_PROXY_VOID(glBlendFunc, (GLenum sfactor, GLenum dfactor), (sfactor, dfactor))
+GLES_PROXY_VOID(glBlendFuncSeparate, (GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha), (sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha))
+GLES_PROXY_VOID(glBufferData, (GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage), (target, size, data, usage))
+GLES_PROXY_VOID(glBufferSubData, (GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data), (target, offset, size, data))
+GLES_PROXY_VOID(glClear, (GLbitfield mask), (mask))
+GLES_PROXY_VOID(glColorMask, (GLboolean r, GLboolean g, GLboolean b, GLboolean a), (r, g, b, a))
+GLES_PROXY_VOID(glCompressedTexImage2D, (GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid* data), (target, level, internalformat, width, height, border, imageSize, data))
+GLES_PROXY_VOID(glCompressedTexSubImage2D, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid* data), (target, level, xoffset, yoffset, width, height, format, imageSize, data))
+GLES_PROXY_RET(GLuint, glCreateProgram, (void), ())
+GLES_PROXY_RET(GLuint, glCreateShader, (GLenum shaderType), (shaderType))
+GLES_PROXY_VOID(glDeleteBuffers, (GLsizei n, const GLuint* buffers), (n, buffers))
+GLES_PROXY_VOID(glDeleteProgram, (GLuint program), (program))
+GLES_PROXY_VOID(glDeleteShader, (GLuint shader), (shader))
+GLES_PROXY_VOID(glDeleteTextures, (GLsizei n, const GLuint* textures), (n, textures))
+GLES_PROXY_VOID(glDepthFunc, (GLenum func), (func))
+GLES_PROXY_VOID(glDepthMask, (GLboolean flag), (flag))
+GLES_PROXY_VOID(glDisable, (GLenum cap), (cap))
+GLES_PROXY_VOID(glDisableVertexAttribArray, (GLuint index), (index))
+GLES_PROXY_VOID(glDrawArrays, (GLenum mode, GLint first, GLsizei count), (mode, first, count))
+GLES_PROXY_VOID(glDrawElements, (GLenum mode, GLsizei count, GLenum type, const GLvoid* indices), (mode, count, type, indices))
+GLES_PROXY_VOID(glEnable, (GLenum cap), (cap))
+GLES_PROXY_VOID(glEnableVertexAttribArray, (GLuint index), (index))
+GLES_PROXY_VOID(glFinish, (void), ())
+GLES_PROXY_VOID(glFlush, (void), ())
+GLES_PROXY_VOID(glFramebufferTexture2D, (GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level), (target, attachment, textarget, texture, level))
+GLES_PROXY_RET(GLint, glGetAttribLocation, (GLuint program, const GLchar* name), (program, name))
+GLES_PROXY_RET(GLint, glGetUniformLocation, (GLuint program, const GLchar* name), (program, name))
+GLES_PROXY_VOID(glLinkProgram, (GLuint program), (program))
+GLES_PROXY_VOID(glScissor, (GLint x, GLint y, GLsizei width, GLsizei height), (x, y, width, height))
+GLES_PROXY_VOID(glShaderSource, (GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length), (shader, count, string, length))
+GLES_PROXY_VOID(glTexImage2D, (GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid* pixels), (target, level, internalformat, width, height, border, format, type, pixels))
+GLES_PROXY_VOID(glTexSubImage2D, (GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels), (target, level, xoffset, yoffset, width, height, format, type, pixels))
+GLES_PROXY_VOID(glUniform1f, (GLint location, GLfloat v0), (location, v0))
+GLES_PROXY_VOID(glUniform1fv, (GLint location, GLsizei count, const GLfloat* value), (location, count, value))
+GLES_PROXY_VOID(glUniform1i, (GLint location, GLint v0), (location, v0))
+GLES_PROXY_VOID(glUniform1iv, (GLint location, GLsizei count, const GLint* value), (location, count, value))
+GLES_PROXY_VOID(glUniform2fv, (GLint location, GLsizei count, const GLfloat* value), (location, count, value))
+GLES_PROXY_VOID(glUniform3f, (GLint location, GLfloat v0, GLfloat v1, GLfloat v2), (location, v0, v1, v2))
+GLES_PROXY_VOID(glUniform3fv, (GLint location, GLsizei count, const GLfloat* value), (location, count, value))
+GLES_PROXY_VOID(glUniform4f, (GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3), (location, v0, v1, v2, v3))
+GLES_PROXY_VOID(glUniform4fv, (GLint location, GLsizei count, const GLfloat* value), (location, count, value))
+GLES_PROXY_VOID(glUniformMatrix4fv, (GLint location, GLsizei count, GLboolean transpose, const GLfloat* value), (location, count, transpose, value))
+GLES_PROXY_VOID(glUseProgram, (GLuint program), (program))
+GLES_PROXY_VOID(glVertexAttribPointer, (GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid* pointer), (index, size, type, normalized, stride, pointer))
+GLES_PROXY_VOID(glViewport, (GLint x, GLint y, GLsizei width, GLsizei height), (x, y, width, height))
 
-void APIENTRY proxy_glBindFramebuffer(GLenum target, GLuint framebuffer) {
-    EnsureReadyFast();
-    dst::patches::Hook_glBindFramebuffer(target, framebuffer);
-}
-
-void APIENTRY proxy_glBindTexture(GLenum target, GLuint texture) {
-    EnsureReadyFast();
-    dst::patches::Hook_glBindTexture(target, texture);
-}
-
-void APIENTRY proxy_glBlendFunc(GLenum sfactor, GLenum dfactor) {
-    EnsureReadyFast();
-    dst::patches::Hook_glBlendFunc(sfactor, dfactor);
-}
-
-void APIENTRY proxy_glBlendFuncSeparate(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) {
-    EnsureReadyFast();
-    dst::patches::Hook_glBlendFuncSeparate(sfactorRGB, dfactorRGB, sfactorAlpha, dfactorAlpha);
-}
-
-void APIENTRY proxy_glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage) {
-    EnsureReadyFast();
-    dst::patches::Hook_glBufferData(target, size, data, usage);
-}
-
-void APIENTRY proxy_glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data) {
-    EnsureReadyFast();
-    dst::patches::Hook_glBufferSubData(target, offset, size, data);
-}
-
-void APIENTRY proxy_glClear(GLbitfield mask) {
-    EnsureReadyFast();
-    dst::patches::Hook_glClear(mask);
-}
-
-void APIENTRY proxy_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
-    EnsureReadyFast();
-    dst::patches::Hook_glColorMask(r, g, b, a);
-}
-
-void APIENTRY proxy_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid* data) {
-    EnsureReadyFast();
-    dst::patches::Hook_glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
-}
-
-void APIENTRY proxy_glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid* data) {
-    EnsureReadyFast();
-    dst::patches::Hook_glCompressedTexSubImage2D(target, level, xoffset, yoffset, width, height, format, imageSize, data);
-}
-
-GLuint APIENTRY proxy_glCreateProgram(void) {
-    EnsureReadyFast();
-    return dst::patches::Hook_glCreateProgram();
-}
-
-GLuint APIENTRY proxy_glCreateShader(GLenum shaderType) {
-    EnsureReadyFast();
-    return dst::patches::Hook_glCreateShader(shaderType);
-}
-
-void APIENTRY proxy_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDeleteBuffers(n, buffers);
-}
-
-void APIENTRY proxy_glDeleteProgram(GLuint program) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDeleteProgram(program);
-}
-
-void APIENTRY proxy_glDeleteShader(GLuint shader) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDeleteShader(shader);
-}
-
-void APIENTRY proxy_glDeleteTextures(GLsizei n, const GLuint* textures) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDeleteTextures(n, textures);
-}
-
-void APIENTRY proxy_glDepthFunc(GLenum func) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDepthFunc(func);
-}
-
-void APIENTRY proxy_glDepthMask(GLboolean flag) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDepthMask(flag);
-}
-
-void APIENTRY proxy_glDisable(GLenum cap) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDisable(cap);
-}
-
-void APIENTRY proxy_glDisableVertexAttribArray(GLuint index) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDisableVertexAttribArray(index);
-}
-
-void APIENTRY proxy_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDrawArrays(mode, first, count);
-}
-
-void APIENTRY proxy_glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {
-    EnsureReadyFast();
-    dst::patches::Hook_glDrawElements(mode, count, type, indices);
-}
-
-void APIENTRY proxy_glEnable(GLenum cap) {
-    EnsureReadyFast();
-    dst::patches::Hook_glEnable(cap);
-}
-
-void APIENTRY proxy_glEnableVertexAttribArray(GLuint index) {
-    EnsureReadyFast();
-    dst::patches::Hook_glEnableVertexAttribArray(index);
-}
-
-void APIENTRY proxy_glFinish(void) {
-    EnsureReadyFast();
-    dst::patches::Hook_glFinish();
-}
-
-void APIENTRY proxy_glFlush(void) {
-    EnsureReadyFast();
-    dst::patches::Hook_glFlush();
-}
-
-void APIENTRY proxy_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
-    EnsureReadyFast();
-    dst::patches::Hook_glFramebufferTexture2D(target, attachment, textarget, texture, level);
-}
-
-GLint APIENTRY proxy_glGetAttribLocation(GLuint program, const GLchar* name) {
-    EnsureReadyFast();
-    return dst::patches::Hook_glGetAttribLocation(program, name);
-}
-
-GLint APIENTRY proxy_glGetUniformLocation(GLuint program, const GLchar* name) {
-    EnsureReadyFast();
-    return dst::patches::Hook_glGetUniformLocation(program, name);
-}
-
-void APIENTRY proxy_glLinkProgram(GLuint program) {
-    EnsureReadyFast();
-    dst::patches::Hook_glLinkProgram(program);
-}
-
-void APIENTRY proxy_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
-    EnsureReadyFast();
-    dst::patches::Hook_glScissor(x, y, width, height);
-}
-
-void APIENTRY proxy_glShaderSource(GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length) {
-    EnsureReadyFast();
-    dst::patches::Hook_glShaderSource(shader, count, string, length);
-}
-
-void APIENTRY proxy_glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
-    EnsureReadyFast();
-    dst::patches::Hook_glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
-}
-
-void APIENTRY proxy_glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
-    EnsureReadyFast();
-    dst::patches::Hook_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
-}
-
-void APIENTRY proxy_glUniform1f(GLint location, GLfloat v0) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniform1f(location, v0);
-}
-
-void APIENTRY proxy_glUniform1fv(GLint location, GLsizei count, const GLfloat* value) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniform1fv(location, count, value);
-}
-
-void APIENTRY proxy_glUniform1i(GLint location, GLint v0) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniform1i(location, v0);
-}
-
-void APIENTRY proxy_glUniform1iv(GLint location, GLsizei count, const GLint* value) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniform1iv(location, count, value);
-}
-
-void APIENTRY proxy_glUniform2fv(GLint location, GLsizei count, const GLfloat* value) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniform2fv(location, count, value);
-}
-
-void APIENTRY proxy_glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniform3f(location, v0, v1, v2);
-}
-
-void APIENTRY proxy_glUniform3fv(GLint location, GLsizei count, const GLfloat* value) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniform3fv(location, count, value);
-}
-
-void APIENTRY proxy_glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniform4f(location, v0, v1, v2, v3);
-}
-
-void APIENTRY proxy_glUniform4fv(GLint location, GLsizei count, const GLfloat* value) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniform4fv(location, count, value);
-}
-
-void APIENTRY proxy_glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUniformMatrix4fv(location, count, transpose, value);
-}
-
-void APIENTRY proxy_glUseProgram(GLuint program) {
-    EnsureReadyFast();
-    dst::patches::Hook_glUseProgram(program);
-}
-
-void APIENTRY proxy_glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid* pointer) {
-    EnsureReadyFast();
-    dst::patches::Hook_glVertexAttribPointer(index, size, type, normalized, stride, pointer);
-}
-
-void APIENTRY proxy_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    EnsureReadyFast();
-    dst::patches::Hook_glViewport(x, y, width, height);
-}
+#undef GLES_PROXY_VOID
+#undef GLES_PROXY_RET
 
 // -----------------------------------------------------------------------------
 // Non-forwarded GLES2 / ANGLE / EXT / NV / OES Wrappers (121)
@@ -603,6 +447,7 @@ void APIENTRY proxy_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) 
 
 #define GLES_FWD_VOID(name, params, args) \
     void APIENTRY fwd_##name params { \
+        DST_X86_STDCALL_ALIAS(fwd_##name); \
         using Fn = void (APIENTRY*) params; \
         static std::atomic<uint32_t> cached_gen{0}; \
         static std::atomic<Fn> cached_fn{nullptr}; \
@@ -622,6 +467,7 @@ void APIENTRY proxy_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) 
 
 #define GLES_FWD_RET(ret_type, name, params, args, fallback_ret) \
     ret_type APIENTRY fwd_##name params { \
+        DST_X86_STDCALL_ALIAS(fwd_##name); \
         using Fn = ret_type (APIENTRY*) params; \
         static std::atomic<uint32_t> cached_gen{0}; \
         static std::atomic<Fn> cached_fn{nullptr}; \

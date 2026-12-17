@@ -103,6 +103,31 @@
     #define DST_GL_APIENTRY
 #endif
 
+#ifndef GL_MAX_TEXTURE_IMAGE_UNITS
+    #define GL_MAX_TEXTURE_IMAGE_UNITS 0x8872
+#endif
+#ifndef GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS
+    #define GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS 0x8B4D
+#endif
+#ifndef GL_MAX_ARRAY_TEXTURE_LAYERS
+    #define GL_MAX_ARRAY_TEXTURE_LAYERS 0x88FF
+#endif
+#ifndef GL_TEXTURE_2D_ARRAY
+    #define GL_TEXTURE_2D_ARRAY 0x8C1A
+#endif
+#ifndef GL_MAP_WRITE_BIT
+    #define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_INVALIDATE_RANGE_BIT
+    #define GL_MAP_INVALIDATE_RANGE_BIT 0x0004
+#endif
+#ifndef GL_MAP_INVALIDATE_BUFFER_BIT
+    #define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
+#endif
+#ifndef GL_MAP_UNSYNCHRONIZED_BIT
+    #define GL_MAP_UNSYNCHRONIZED_BIT 0x0020
+#endif
+
 namespace dst::gl {
 
 // -----------------------------------------------------------------------------
@@ -160,6 +185,13 @@ using PFN_glFramebufferTexture2D = void (DST_GL_APIENTRY*)(GLenum, GLenum, GLenu
 using PFN_glCheckFramebufferStatus = GLenum (DST_GL_APIENTRY*)(GLenum);
 using PFN_glGenerateMipmap = void (DST_GL_APIENTRY*)(GLenum);
 using PFN_glBlendFuncSeparate = void (DST_GL_APIENTRY*)(GLenum, GLenum, GLenum, GLenum);
+using PFN_glMapBufferRange = void* (DST_GL_APIENTRY*)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+using PFN_glGenSamplers = void (DST_GL_APIENTRY*)(GLsizei, GLuint*);
+using PFN_glDeleteSamplers = void (DST_GL_APIENTRY*)(GLsizei, const GLuint*);
+using PFN_glBindSampler = void (DST_GL_APIENTRY*)(GLuint, GLuint);
+using PFN_glSamplerParameteri = void (DST_GL_APIENTRY*)(GLuint, GLenum, GLint);
+using PFN_glCompressedTexImage3D = void (DST_GL_APIENTRY*)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLsizei, GLint, GLsizei, const GLvoid*);
+using PFN_glCompressedTexSubImage3D = void (DST_GL_APIENTRY*)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLsizei, const GLvoid*);
 
 extern PFN_glMapBuffer real_glMapBuffer;
 extern PFN_glUnmapBuffer real_glUnmapBuffer;
@@ -212,6 +244,13 @@ extern PFN_glFramebufferTexture2D real_glFramebufferTexture2D;
 extern PFN_glCheckFramebufferStatus real_glCheckFramebufferStatus;
 extern PFN_glGenerateMipmap real_glGenerateMipmap;
 extern PFN_glBlendFuncSeparate real_glBlendFuncSeparate;
+extern PFN_glMapBufferRange real_glMapBufferRange;
+extern PFN_glGenSamplers real_glGenSamplers;
+extern PFN_glDeleteSamplers real_glDeleteSamplers;
+extern PFN_glBindSampler real_glBindSampler;
+extern PFN_glSamplerParameteri real_glSamplerParameteri;
+extern PFN_glCompressedTexImage3D real_glCompressedTexImage3D;
+extern PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D;
 
 // -----------------------------------------------------------------------------
 // GL 1.1 Entry Points (18 functions)

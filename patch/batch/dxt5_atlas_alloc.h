@@ -5,6 +5,24 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    #include <emmintrin.h>
+    #define DST_ATLAS_SSE2 1
+#else
+    #define DST_ATLAS_SSE2 0
+#endif
+
+struct AtlasUvRemap {
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float du = 0.0f;
+    float dv = 0.0f;
+    float min_u = 0.0f;
+    float max_u = 1.0f;
+    float min_v = 0.0f;
+    float max_v = 1.0f;
+};
+
 inline bool Dxt5BlockEqual(const uint8_t* a, const uint8_t* b) {
     uint64_t a0, a1, b0, b1;
     std::memcpy(&a0, a, 8);
@@ -84,9 +102,23 @@ inline bool Dxt5RleDecompress(const uint8_t* src, size_t src_bytes, size_t expec
             const uint8_t* blk = src + sp;
             sp += 16u;
             uint8_t* dst = out.data() + dp;
+#if DST_ATLAS_SSE2
+            const __m128i vblk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk));
+            size_t k = 0;
+            for (; k + 4 <= cnt; k += 4) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ((k + 0) << 4)), vblk);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ((k + 1) << 4)), vblk);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ((k + 2) << 4)), vblk);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + ((k + 3) << 4)), vblk);
+            }
+            for (; k < cnt; ++k) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (k << 4)), vblk);
+            }
+#else
             for (size_t k = 0; k < cnt; ++k) {
                 std::memcpy(dst + (k << 4), blk, 16);
             }
+#endif
             dp += bytes;
         } else {
             if (sp + bytes > src_bytes) return false;
@@ -104,6 +136,17 @@ static constexpr int kDxt5MipLevels = 5;
 
 inline bool IsPowerOfTwo(int v) {
     return v > 0 && (v & (v - 1)) == 0;
+}
+
+inline int RoundUpPow2(int v) {
+    if (v <= 1) return 1;
+    unsigned u = static_cast<unsigned>(v - 1);
+    u |= u >> 1;
+    u |= u >> 2;
+    u |= u >> 4;
+    u |= u >> 8;
+    u |= u >> 16;
+    return static_cast<int>(u + 1u);
 }
 
 inline bool IsEligibleDxt5Dim(int w, int h, int atlas_size) {

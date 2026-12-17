@@ -68,6 +68,13 @@ PFN_glFramebufferTexture2D real_glFramebufferTexture2D = nullptr;
 PFN_glCheckFramebufferStatus real_glCheckFramebufferStatus = nullptr;
 PFN_glGenerateMipmap real_glGenerateMipmap = nullptr;
 PFN_glBlendFuncSeparate real_glBlendFuncSeparate = nullptr;
+PFN_glMapBufferRange real_glMapBufferRange = nullptr;
+PFN_glGenSamplers real_glGenSamplers = nullptr;
+PFN_glDeleteSamplers real_glDeleteSamplers = nullptr;
+PFN_glBindSampler real_glBindSampler = nullptr;
+PFN_glSamplerParameteri real_glSamplerParameteri = nullptr;
+PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
+PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
 
 void EnsureContextFunctionsLoaded() {
     // Resolved once in PlatformInit() via OpenGL.framework on macOS.
@@ -182,6 +189,13 @@ void PlatformInit() {
     ResolveGLSym(real_glCheckFramebufferStatus, "glCheckFramebufferStatus", "glCheckFramebufferStatusEXT");
     ResolveGLSym(real_glGenerateMipmap, "glGenerateMipmap", "glGenerateMipmapEXT");
     ResolveGLSym(real_glBlendFuncSeparate, "glBlendFuncSeparate", "glBlendFuncSeparateEXT");
+    ResolveGLSym(real_glMapBufferRange, "glMapBufferRange");
+    ResolveGLSym(real_glGenSamplers, "glGenSamplers");
+    ResolveGLSym(real_glDeleteSamplers, "glDeleteSamplers");
+    ResolveGLSym(real_glBindSampler, "glBindSampler");
+    ResolveGLSym(real_glSamplerParameteri, "glSamplerParameteri");
+    ResolveGLSym(real_glCompressedTexImage3D, "glCompressedTexImage3D", "glCompressedTexImage3DARB");
+    ResolveGLSym(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DARB");
 
     InstallFlushBufferHook();
 }

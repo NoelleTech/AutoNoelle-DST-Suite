@@ -69,6 +69,13 @@ PFN_glFramebufferTexture2D real_glFramebufferTexture2D = nullptr;
 PFN_glCheckFramebufferStatus real_glCheckFramebufferStatus = nullptr;
 PFN_glGenerateMipmap real_glGenerateMipmap = nullptr;
 PFN_glBlendFuncSeparate real_glBlendFuncSeparate = nullptr;
+PFN_glMapBufferRange real_glMapBufferRange = nullptr;
+PFN_glGenSamplers real_glGenSamplers = nullptr;
+PFN_glDeleteSamplers real_glDeleteSamplers = nullptr;
+PFN_glBindSampler real_glBindSampler = nullptr;
+PFN_glSamplerParameteri real_glSamplerParameteri = nullptr;
+PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
+PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
 
 // GL 1.1 function pointers (18)
 PFN_glBindTexture real_glBindTexture = nullptr;
@@ -257,6 +264,13 @@ void EnsureContextFunctionsLoaded() {
     ResolveExt(real_glCheckFramebufferStatus, "glCheckFramebufferStatus", "glCheckFramebufferStatusEXT");
     ResolveExt(real_glGenerateMipmap, "glGenerateMipmap", "glGenerateMipmapEXT");
     ResolveExt(real_glBlendFuncSeparate, "glBlendFuncSeparate", "glBlendFuncSeparateEXT");
+    ResolveExt(real_glMapBufferRange, "glMapBufferRange");
+    ResolveExt(real_glGenSamplers, "glGenSamplers");
+    ResolveExt(real_glDeleteSamplers, "glDeleteSamplers");
+    ResolveExt(real_glBindSampler, "glBindSampler");
+    ResolveExt(real_glSamplerParameteri, "glSamplerParameteri");
+    ResolveExt(real_glCompressedTexImage3D, "glCompressedTexImage3D", "glCompressedTexImage3DARB");
+    ResolveExt(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DARB");
 
     if (real_glUseProgram != nullptr && real_glBindBuffer != nullptr) {
         g_ext_loaded.store(true, std::memory_order_release);

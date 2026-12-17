@@ -15,6 +15,12 @@
 #include <cwchar>
 #include <mutex>
 
+#if defined(_MSC_VER) && defined(_M_IX86)
+    #define DST_X86_STDCALL_ALIAS(sym) __pragma(comment(linker, "/ALTERNATENAME:_" #sym "=" __FUNCDNAME__))
+#else
+    #define DST_X86_STDCALL_ALIAS(sym)
+#endif
+
 extern "C" {
 using EGLBoolean = unsigned int;
 using EGLenum = unsigned int;
@@ -426,6 +432,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
 }
 
 EGLBoolean APIENTRY proxy_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
+    DST_X86_STDCALL_ALIAS(proxy_eglSwapBuffers);
     EnsureLoaded();
     if (g_gles_on_swap_buffers) {
         g_gles_on_swap_buffers();
@@ -444,6 +451,7 @@ EGLBoolean APIENTRY proxy_eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
 }
 
 EGLBoolean APIENTRY proxy_eglSwapInterval(EGLDisplay dpy, EGLint interval) {
+    DST_X86_STDCALL_ALIAS(proxy_eglSwapInterval);
     EnsureLoaded();
     g_game_requested_interval.store(interval, std::memory_order_relaxed);
     const int desired = g_gles_get_desired_swap_interval ? g_gles_get_desired_swap_interval() : -1;
@@ -458,6 +466,7 @@ EGLBoolean APIENTRY proxy_eglSwapInterval(EGLDisplay dpy, EGLint interval) {
 }
 
 EGLBoolean APIENTRY proxy_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
+    DST_X86_STDCALL_ALIAS(proxy_eglMakeCurrent);
     EnsureLoaded();
     // Detaching a context (ctx == nullptr) happens during Threaded Renderer handoff from the
     // main thread to the render thread; preserve tracked GL state across thread migration and
@@ -483,6 +492,7 @@ EGLBoolean APIENTRY proxy_eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSur
 }
 
 EGLBoolean APIENTRY proxy_eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
+    DST_X86_STDCALL_ALIAS(proxy_eglDestroyContext);
     EnsureLoaded();
     if (ctx != nullptr && g_active_ctx.load(std::memory_order_acquire) == ctx) {
         if (g_gles_on_context_reset) {
@@ -494,6 +504,7 @@ EGLBoolean APIENTRY proxy_eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
 }
 
 EGLProc APIENTRY proxy_eglGetProcAddress(const char* procname) {
+    DST_X86_STDCALL_ALIAS(proxy_eglGetProcAddress);
     EnsureLoaded();
     EGLProc real_p = real_eglGetProcAddress ? real_eglGetProcAddress(procname) : nullptr;
     if (!real_p) {
@@ -518,6 +529,7 @@ EGLProc APIENTRY proxy_eglGetProcAddress(const char* procname) {
 
 #define EGL_FWD_RET(ret_type, name, params, args, fallback_ret) \
     ret_type APIENTRY fwd_##name params { \
+        DST_X86_STDCALL_ALIAS(fwd_##name); \
         using Fn = ret_type (APIENTRY*) params; \
         static std::atomic<uint32_t> cached_gen{0}; \
         static std::atomic<Fn> cached_fn{nullptr}; \

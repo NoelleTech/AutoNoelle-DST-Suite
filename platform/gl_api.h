@@ -203,6 +203,8 @@ using PFN_glCompressedTexImage3D = void (DST_GL_APIENTRY*)(GLenum, GLint, GLenum
 using PFN_glCompressedTexSubImage3D = void (DST_GL_APIENTRY*)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLsizei, const GLvoid*);
 using PFN_glVertexAttribDivisor = void (DST_GL_APIENTRY*)(GLuint, GLuint);
 using PFN_glMultiDrawArraysIndirectEXT = void (DST_GL_APIENTRY*)(GLenum, const void*, GLsizei, GLsizei);
+using PFN_glMultiDrawArraysANGLE = void (DST_GL_APIENTRY*)(GLenum, const GLint*, const GLsizei*, GLsizei);
+using PFN_glMultiDrawArraysInstancedBaseInstanceANGLE = void (DST_GL_APIENTRY*)(GLenum, const GLint*, const GLsizei*, const GLsizei*, const GLuint*, GLsizei);
 using PFN_glCopyBufferSubData = void (DST_GL_APIENTRY*)(GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr);
 
 extern PFN_glMapBuffer real_glMapBuffer;
@@ -265,6 +267,8 @@ extern PFN_glCompressedTexImage3D real_glCompressedTexImage3D;
 extern PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D;
 extern PFN_glVertexAttribDivisor real_glVertexAttribDivisor;
 extern PFN_glMultiDrawArraysIndirectEXT real_glMultiDrawArraysIndirectEXT;
+extern PFN_glMultiDrawArraysANGLE real_glMultiDrawArraysANGLE;
+extern PFN_glMultiDrawArraysInstancedBaseInstanceANGLE real_glMultiDrawArraysInstancedBaseInstanceANGLE;
 extern PFN_glCopyBufferSubData real_glCopyBufferSubData;
 
 // -----------------------------------------------------------------------------

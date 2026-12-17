@@ -78,6 +78,8 @@ PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
 PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
 PFN_glVertexAttribDivisor real_glVertexAttribDivisor = nullptr;
 PFN_glMultiDrawArraysIndirectEXT real_glMultiDrawArraysIndirectEXT = nullptr;
+PFN_glMultiDrawArraysANGLE real_glMultiDrawArraysANGLE = nullptr;
+PFN_glMultiDrawArraysInstancedBaseInstanceANGLE real_glMultiDrawArraysInstancedBaseInstanceANGLE = nullptr;
 PFN_glCopyBufferSubData real_glCopyBufferSubData = nullptr;
 
 // GL 1.1 function pointers (18)
@@ -276,6 +278,8 @@ void EnsureContextFunctionsLoaded() {
     ResolveExt(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DARB");
     ResolveExt(real_glVertexAttribDivisor, "glVertexAttribDivisor", "glVertexAttribDivisorARB");
     ResolveExt(real_glMultiDrawArraysIndirectEXT, "glMultiDrawArraysIndirect", "glMultiDrawArraysIndirectEXT");
+    ResolveExt(real_glMultiDrawArraysANGLE, "glMultiDrawArraysANGLE", "glMultiDrawArraysEXT");
+    ResolveExt(real_glMultiDrawArraysInstancedBaseInstanceANGLE, "glMultiDrawArraysInstancedBaseInstanceANGLE");
     ResolveExt(real_glCopyBufferSubData, "glCopyBufferSubData");
 
     if (real_glUseProgram != nullptr && real_glBindBuffer != nullptr) {

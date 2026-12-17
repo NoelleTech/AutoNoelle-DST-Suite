@@ -220,7 +220,13 @@ enum class ShaderKind : int {
     AnimSkinned = 2,
     AnimBloom = 3,
     AnimBloomSkinned = 4,
+    Ground = 5,
 };
+
+static inline bool IsAnimKind(ShaderKind k) {
+    return k == ShaderKind::Anim || k == ShaderKind::AnimSkinned ||
+           k == ShaderKind::AnimBloom || k == ShaderKind::AnimBloomSkinned;
+}
 
 static const char* ShaderKindName(ShaderKind k) {
     switch (k) {
@@ -229,6 +235,7 @@ static const char* ShaderKindName(ShaderKind k) {
         case ShaderKind::AnimSkinned: return "anim_skinned";
         case ShaderKind::AnimBloom: return "anim_bloom";
         case ShaderKind::AnimBloomSkinned: return "anim_bloom_skinned";
+        case ShaderKind::Ground: return "ground";
     }
     return "unknown";
 }
@@ -306,6 +313,14 @@ struct ProgramState {
     GLuint fs_shader = 0;
 
     GLint orig_pos2d_uv_loc = -1;
+    GLint ground_pos_loc = -1;
+    GLint ground_uv_loc = -1;
+    GLint ground_mw_loc = -1;
+    GLint ground_mpvw_loc = -1;
+    bool ground_mw_valid = false;
+    bool ground_mpvw_valid = false;
+    float ground_last_mw[16] = {0};
+    float ground_last_mpvw[16] = {0};
     int multi_tex_slots = 0;
     int multi_mat_slots = 0;
     bool is_triple_atlas = false;
@@ -454,7 +469,20 @@ static bool HasDefine(const std::string& src, const char* macro) {
 }
 
 static ShaderKind ClassifyProgram(const std::string& vs, const std::string& fs) {
-    if (vs.find("POS2D_UV") == std::string::npos) return ShaderKind::Unknown;
+    if (vs.find("POS2D_UV") == std::string::npos) {
+        // Detect static turf/ground shaders (ground.ksh, ground_underground.ksh, ground_overlay.ksh):
+        // VS: attribute vec3 POSITION + attribute vec2 TEXCOORD0 + uniform mat4 MatrixPVW + MatrixW
+        // FS: NOISE_REPEAT_SIZE + LIGHTMAP_WORLD_EXTENTS
+        if (vs.find("POSITION") != std::string::npos &&
+            vs.find("TEXCOORD0") != std::string::npos &&
+            vs.find("MatrixPVW") != std::string::npos &&
+            vs.find("MatrixW") != std::string::npos &&
+            fs.find("NOISE_REPEAT_SIZE") != std::string::npos &&
+            fs.find("LIGHTMAP_WORLD_EXTENTS") != std::string::npos) {
+            return ShaderKind::Ground;
+        }
+        return ShaderKind::Unknown;
+    }
     if (HasDefine(vs, "FADE_OUT") || HasDefine(vs, "HAUNT") ||
         HasDefine(vs, "HOLO") || HasDefine(vs, "UI_HOLO") || HasDefine(vs, "UI_CC") ||
         HasDefine(fs, "FADE_OUT") || HasDefine(fs, "HAUNT") ||
@@ -887,6 +915,11 @@ static bool RewriteFragmentShaderForBatchES3(const std::string& raw_orig_fs, int
         const char* inject =
             "\n"
             "    int _dst_mi = PS_SMI.y;\n"
+            "    if (_dst_mi >= 128) {\n"
+            "        vec4 _dst_bc = DstBatchSampleTex( PS_TEXCOORD.xy, PS_SMI.x, PS_SMI.z );\n"
+            "        _dst_FragColor = vec4(0.0, 0.0, 0.0, _dst_bc.a);\n"
+            "        return;\n"
+            "    }\n"
             "    vec3 _dst_params = BATCH_PARAMS[_dst_mi];\n";
         out_fs.insert(brace_pos + 1, inject);
 
@@ -1529,6 +1562,12 @@ struct ShadowBuffer {
     uint8_t mega_os_mask = 0;
     bool mega_dynamic = false;
     std::vector<uint8_t> mega_chunk_os_mask;
+    uint32_t ground_mega_gen = 0;
+    uint32_t ground_mega_epoch = 0;
+    uint32_t ground_mega_base_vert = 0;
+    uint32_t ground_mega_vert_count = 0;
+    uint32_t ground_mega_src_stride = 0;
+    uint32_t ground_mega_uv_off = 0;
 };
 
 static constexpr size_t kFastBufSlots = 65536;
@@ -1573,6 +1612,12 @@ static void DrainRetiredBuffers(bool drain_all) {
                     sb->mega_os_mask = 0;
                     sb->mega_dynamic = false;
                     sb->mega_chunk_os_mask.clear();
+                    sb->ground_mega_gen = 0;
+                    sb->ground_mega_epoch = 0;
+                    sb->ground_mega_base_vert = 0;
+                    sb->ground_mega_vert_count = 0;
+                    sb->ground_mega_src_stride = 0;
+                    sb->ground_mega_uv_off = 0;
                     g_pooled_buffers.push_back(sb);
                 } else {
                     to_delete.push_back(sb);
@@ -1686,6 +1731,7 @@ static_assert(sizeof(GpuDrawInstance) == 40, "GpuDrawInstance must be 40 bytes")
 static constexpr size_t MAX_GPU_BATCH_DRAWS = 16384;
 static constexpr uint32_t MEGA_VBO_INIT_VERTS = 524288;  // 8 MB initial
 static constexpr uint32_t MEGA_VBO_MAX_VERTS = 4194304;  // 64 MB ceiling
+static constexpr uint8_t kBloomMaskMatSlot = 255u;       // Sentinel in GpuDrawInstance.m for anim_bloom inside anim batch
 
 enum class FlushReason : int {
     KeyProg = 0,
@@ -1722,8 +1768,10 @@ struct FrameStats {
     uint64_t path_idx_draws = 0;
     uint64_t path_gpu_draws = 0;
     uint64_t path_eng_fast_draws = 0;
+    uint64_t path_ground_draws = 0;
     uint64_t linear_batches_out = 0;
     uint64_t gpu_batches_out = 0;
+    uint64_t ground_batches_out = 0;
     uint64_t unbatched_da = 0;
     uint64_t unbatched_de = 0;
     uint64_t buf_data_calls = 0;
@@ -1828,10 +1876,13 @@ struct ThreadGLState {
     bool batch_active = false;
     bool batch_all_linear_tris = true;
     bool batch_is_gpu = false;
+    bool batch_is_ground = false;
     bool profile_this_frame = false;
     ProgramState* batch_ps = nullptr;
     uint64_t batch_key_version = 0;
     BatchKey batch_key;
+    BatchKey scratch_key;
+    BatchKey scratch_bloom_key;
     GLuint batch_tex_slots[kMaxBatchTexSlots] = {0};
     int batch_tex_count = 0;
     GLuint batch_unit_tex[kMaxDedicatedTexSlots] = {0};
@@ -1862,8 +1913,11 @@ struct ThreadGLState {
     size_t batch_vbo_cap = 0;
     size_t batch_ibo_cap = 0;
 
-    // GPU-transform path (ES3.1 Mega-VBO + instanced MatrixW + glMultiDrawArraysIndirectEXT)
+    // GPU-transform path (ES3.1 Mega-VBO + instanced MatrixW + ANGLE_multi_draw / glMultiDrawArraysIndirectEXT)
     bool gpu_xform_ready = false;
+    bool use_angle_multi_draw_anim = false;
+    bool use_angle_multi_draw_ground = false;
+    bool ground_batch_enabled = true;
     GLuint gpu_vao = 0;
     GLuint mega_vbo = 0;
     uint32_t mega_vbo_cap_verts = 0;
@@ -1873,8 +1927,25 @@ struct ThreadGLState {
     GLuint gpu_cmd_vbo = 0;
     std::vector<GpuDrawInstance> gpu_insts;
     std::vector<DrawArraysIndirectCmd> gpu_cmds;
+    std::vector<GLint> gpu_firsts;
+    std::vector<GLsizei> gpu_counts;
+    std::vector<GLsizei> gpu_inst_counts;
+    std::vector<GLuint> gpu_base_insts;
     size_t gpu_draws_count = 0;
     size_t gpu_verts_count = 0;
+
+    // Ground GPU Mega-VBO path (tight-packed 20B/vert: vec3 POSITION + vec2 TEXCOORD0, original ground shader + MDI)
+    GLuint ground_vao = 0;
+    GLuint ground_mega_vbo = 0;
+    GLint ground_vao_pos_loc = -1;
+    GLint ground_vao_uv_loc = -1;
+    uint32_t ground_mega_cap_verts = 0;
+    uint32_t ground_mega_used_verts = 0;
+    uint32_t ground_mega_epoch = 1;
+    GLsizei last_ground_draw_count = 0;
+    std::vector<uint8_t> ground_compact_scratch;
+    static constexpr uint32_t GROUND_MEGA_INIT_VERTS = 262144u;  // ~5 MB (20B/vert)
+    static constexpr uint32_t GROUND_MEGA_MAX_VERTS = 8388608u;  // ~160 MB ceiling (grows lazily)
 
     BatchMode active_atlas_mode = BatchMode::All;
     v4::Dxt5DynamicAtlas dxt5_atlas;
@@ -1890,6 +1961,13 @@ struct ThreadGLState {
         if (gpu_xform_ready && gpu_insts.size() < MAX_GPU_BATCH_DRAWS) {
             gpu_insts.resize(MAX_GPU_BATCH_DRAWS);
             gpu_cmds.resize(MAX_GPU_BATCH_DRAWS);
+            gpu_firsts.resize(MAX_GPU_BATCH_DRAWS);
+            gpu_counts.resize(MAX_GPU_BATCH_DRAWS);
+            gpu_inst_counts.assign(MAX_GPU_BATCH_DRAWS, 1);
+            gpu_base_insts.resize(MAX_GPU_BATCH_DRAWS);
+            for (size_t i = 0; i < MAX_GPU_BATCH_DRAWS; ++i) {
+                gpu_base_insts[i] = static_cast<GLuint>(i);
+            }
         }
     }
 
@@ -2179,7 +2257,7 @@ static void EnsureBatchGLResources() {
 #endif
     const char* upload_mode = tl.use_dynamic_subdata ? "dynamic_subdata" : "stream_orphan";
 
-    // Probe ES3.1 GPU-transform path (Mega-VBO + instanced GpuDrawInstance + glMultiDrawArraysIndirectEXT).
+    // Probe ES3.1 GPU-transform path (Mega-VBO + instanced GpuDrawInstance + ANGLE_multi_draw / MDI).
     bool gpu_xform_allowed = true;
     {
         const std::string env_gx = dst::host::GetEnv("DST_BATCH_GPU_XFORM");
@@ -2188,14 +2266,39 @@ static void EnsureBatchGLResources() {
             gpu_xform_allowed = parsed_gx;
         }
     }
+    tl.ground_batch_enabled = true;
+    {
+        const std::string env_gnd = dst::host::GetEnv("DST_BATCH_GROUND");
+        bool parsed_gnd = true;
+        if (!env_gnd.empty() && dst::config::ParseToggleString(env_gnd, parsed_gnd)) {
+            tl.ground_batch_enabled = parsed_gnd;
+        }
+    }
+    auto has_ext_token = [](const char* exts, const char* tok) -> bool {
+        if (!exts || !tok) return false;
+        const size_t tlen = std::strlen(tok);
+        const char* p = exts;
+        while ((p = std::strstr(p, tok)) != nullptr) {
+            const bool left_ok = (p == exts || p[-1] == ' ');
+            const bool right_ok = (p[tlen] == '\0' || p[tlen] == ' ');
+            if (left_ok && right_ok) return true;
+            p += tlen;
+        }
+        return false;
+    };
     const char* ext_all = real_glGetString ? reinterpret_cast<const char*>(real_glGetString(GL_EXTENSIONS)) : nullptr;
-    const bool has_mdi = (ext_all && std::strstr(ext_all, "GL_EXT_multi_draw_indirect") != nullptr);
-    const bool has_bi = (ext_all && (std::strstr(ext_all, "GL_EXT_base_instance") != nullptr ||
-                                     std::strstr(ext_all, "GL_ANGLE_base_vertex_base_instance") != nullptr));
+    const bool has_mdi = has_ext_token(ext_all, "GL_EXT_multi_draw_indirect");
+    const bool has_bi = has_ext_token(ext_all, "GL_EXT_base_instance") ||
+                        has_ext_token(ext_all, "GL_ANGLE_base_vertex_base_instance");
+    const bool has_angle_md = has_ext_token(ext_all, "GL_ANGLE_multi_draw");
+    tl.use_angle_multi_draw_ground = (has_angle_md && real_glMultiDrawArraysANGLE != nullptr);
+    // Keep Anim on glMultiDrawArraysIndirectEXT (uses instanced baseInstance cleanly on ANGLE Vulkan);
+    // Ground uses GL_ANGLE_multi_draw (glMultiDrawArraysANGLE) with zero GL_DRAW_INDIRECT_BUFFER upload.
+    tl.use_angle_multi_draw_anim = false;
+    const bool has_anim_draw_api = (has_mdi && has_bi && real_glMultiDrawArraysIndirectEXT != nullptr);
     if (gpu_xform_allowed && g_tex_caps.is_es3 && tl.batch_vao != 0 && tl.batch_bind_vao_fn &&
-        has_mdi && has_bi &&
-        real_glGenVertexArrays && real_glVertexAttribDivisor &&
-        real_glMultiDrawArraysIndirectEXT && real_glCopyBufferSubData) {
+        has_anim_draw_api &&
+        real_glGenVertexArrays && real_glVertexAttribDivisor && real_glCopyBufferSubData) {
         GLuint gvao = 0;
         real_glGenVertexArrays(1, &gvao);
         if (gvao != 0) {
@@ -2233,6 +2336,25 @@ static void EnsureBatchGLResources() {
 
             tl.gl_array_buffer = tl.gpu_inst_vbo;
             tl.gl_vbo_known = true;
+
+            // Ground GPU Mega-VBO (20B/vert: vec3 POSITION + vec2 TEXCOORD0)
+            GLuint gnd_vao = 0;
+            real_glGenVertexArrays(1, &gnd_vao);
+            if (gnd_vao != 0) {
+                tl.ground_vao = gnd_vao;
+                tl.ground_vao_pos_loc = -1;
+                tl.ground_vao_uv_loc = -1;
+                if (tl.ground_mega_vbo == 0) real_glGenBuffers(1, &tl.ground_mega_vbo);
+                real_glBindBuffer(GL_ARRAY_BUFFER, tl.ground_mega_vbo);
+                tl.ground_mega_cap_verts = ThreadGLState::GROUND_MEGA_INIT_VERTS;
+                tl.ground_mega_used_verts = 0;
+                real_glBufferData(GL_ARRAY_BUFFER,
+                                  static_cast<GLsizeiptr>(tl.ground_mega_cap_verts) * 20,
+                                  nullptr, GL_STATIC_DRAW);
+                tl.gl_array_buffer = tl.ground_mega_vbo;
+                tl.gl_vbo_known = true;
+            }
+
             tl.batch_bind_vao_fn(prev_vao);
             tl.gl_batch_vao_bound = false;
             tl.gl_bound_internal_vao = 0;
@@ -2242,9 +2364,11 @@ static void EnsureBatchGLResources() {
         }
     }
 
-    LogMsg("[DSTBatch] GL resources ready (GL_VERSION=%s, GL_RENDERER=%s, batch_vao=%u[%s], upload=%s, idx32=%d, max_verts=%zu, gpu_xform=%d)",
+    LogMsg("[DSTBatch] GL resources ready (GL_VERSION=%s, GL_RENDERER=%s, batch_vao=%u[%s], upload=%s, idx32=%d, max_verts=%zu, gpu_xform=%d, angle_md=%d/%d, gnd_en=%d)",
            ver ? ver : "null", ren ? ren : "null", tl.batch_vao, vao_flavor, upload_mode,
-           tl.use_uint32_indices ? 1 : 0, tl.max_batch_verts, tl.gpu_xform_ready ? 1 : 0);
+           tl.use_uint32_indices ? 1 : 0, tl.max_batch_verts, tl.gpu_xform_ready ? 1 : 0,
+           tl.use_angle_multi_draw_anim ? 1 : 0, tl.use_angle_multi_draw_ground ? 1 : 0,
+           tl.ground_batch_enabled ? 1 : 0);
 }
 
 static void FlushBatch(FlushReason reason);
@@ -2347,6 +2471,138 @@ static bool EnsureMegaVboResident(ShadowBuffer* sb) {
     return true;
 }
 
+static bool EnsureGroundMegaVboResident(ShadowBuffer* sb, uint32_t src_stride = 0u, uint32_t src_uv_off = 0u,
+                                        uint32_t needed_verts = 0u) {
+    if (!sb || !tl.gpu_xform_ready || tl.ground_vao == 0 || tl.ground_mega_vbo == 0 || sb->mega_dynamic) {
+        return false;
+    }
+    if (src_stride == 0u) {
+        src_stride = sb->ground_mega_src_stride;
+        src_uv_off = sb->ground_mega_uv_off;
+    }
+    if (src_stride < 20u || src_stride > 64u || (src_stride & 3u) != 0u ||
+        src_uv_off < 12u || src_uv_off + 8u > src_stride || (src_uv_off & 3u) != 0u) {
+        return false;
+    }
+    const size_t total_bytes = sb->data.size();
+    if (total_bytes < src_stride) return false;
+    const uint32_t cap_verts = static_cast<uint32_t>(total_bytes / src_stride);
+    uint32_t n_verts = (needed_verts > 0u && needed_verts < cap_verts) ? needed_verts : cap_verts;
+    if (n_verts == 0u || n_verts > ThreadGLState::GROUND_MEGA_MAX_VERTS) return false;
+
+    if (tl.ground_mega_used_verts + n_verts > tl.ground_mega_cap_verts) {
+        if (tl.ground_mega_cap_verts < ThreadGLState::GROUND_MEGA_MAX_VERTS) {
+            uint32_t new_cap = tl.ground_mega_cap_verts;
+            while (new_cap < tl.ground_mega_used_verts + n_verts && new_cap < ThreadGLState::GROUND_MEGA_MAX_VERTS) {
+                new_cap = std::min(new_cap * 2u, ThreadGLState::GROUND_MEGA_MAX_VERTS);
+            }
+            if (new_cap >= tl.ground_mega_used_verts + n_verts) {
+                GLuint new_vbo = 0;
+                real_glGenBuffers(1, &new_vbo);
+                if (new_vbo != 0) {
+                    real_glBindBuffer(GL_COPY_WRITE_BUFFER, new_vbo);
+                    real_glBufferData(GL_COPY_WRITE_BUFFER,
+                                      static_cast<GLsizeiptr>(new_cap) * 20,
+                                      nullptr, GL_STATIC_DRAW);
+                    if (tl.ground_mega_used_verts > 0) {
+                        real_glBindBuffer(GL_COPY_READ_BUFFER, tl.ground_mega_vbo);
+                        real_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                                                 0, 0, static_cast<GLsizeiptr>(tl.ground_mega_used_verts) * 20);
+                        real_glBindBuffer(GL_COPY_READ_BUFFER, 0);
+                    }
+                    real_glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+
+                    if (tl.ground_vao_pos_loc >= 0 && tl.ground_vao_uv_loc >= 0) {
+                        const GLuint prev_internal = tl.gl_bound_internal_vao;
+                        tl.batch_bind_vao_fn(tl.ground_vao);
+                        real_glBindBuffer(GL_ARRAY_BUFFER, new_vbo);
+                        real_glVertexAttribPointer(static_cast<GLuint>(tl.ground_vao_pos_loc), 3, GL_FLOAT, GL_FALSE, 20, reinterpret_cast<const void*>(0));
+                        real_glVertexAttribPointer(static_cast<GLuint>(tl.ground_vao_uv_loc), 2, GL_FLOAT, GL_FALSE, 20, reinterpret_cast<const void*>(12));
+                        tl.gl_array_buffer = new_vbo;
+                        tl.gl_vbo_known = true;
+                        if (prev_internal == tl.ground_vao) {
+                            tl.gl_batch_vao_bound = true;
+                            tl.gl_bound_internal_vao = tl.ground_vao;
+                        } else if (prev_internal == tl.gpu_vao) {
+                            tl.batch_bind_vao_fn(tl.gpu_vao);
+                            tl.gl_batch_vao_bound = true;
+                            tl.gl_bound_internal_vao = tl.gpu_vao;
+                        } else if (prev_internal == tl.batch_vao) {
+                            tl.batch_bind_vao_fn(tl.batch_vao);
+                            tl.gl_batch_vao_bound = true;
+                            tl.gl_bound_internal_vao = tl.batch_vao;
+                        } else {
+                            tl.batch_bind_vao_fn(tl.bound_vao);
+                            tl.gl_batch_vao_bound = false;
+                            tl.gl_bound_internal_vao = 0;
+                        }
+                    }
+
+                    real_glDeleteBuffers(1, &tl.ground_mega_vbo);
+                    tl.ground_mega_vbo = new_vbo;
+                    tl.ground_mega_cap_verts = new_cap;
+                }
+            }
+        }
+        if (tl.ground_mega_used_verts + n_verts > tl.ground_mega_cap_verts) {
+            if (tl.batch_active && tl.batch_is_ground) {
+                FlushBatch(FlushReason::Capacity);
+            }
+            // Orphan the VBO before resetting offset to 0 so ANGLE/Vulkan never stalls on in-flight GPU reads.
+            real_glBindBuffer(GL_ARRAY_BUFFER, tl.ground_mega_vbo);
+            tl.gl_array_buffer = tl.ground_mega_vbo;
+            tl.gl_vbo_known = true;
+            real_glBufferData(GL_ARRAY_BUFFER,
+                              static_cast<GLsizeiptr>(tl.ground_mega_cap_verts) * 20,
+                              nullptr, GL_STATIC_DRAW);
+            tl.ground_mega_used_verts = 0;
+            if (++tl.ground_mega_epoch == 0) tl.ground_mega_epoch = 1;
+            if (n_verts > tl.ground_mega_cap_verts) return false;
+        }
+    }
+
+    const uint32_t base_v = tl.ground_mega_used_verts;
+    const uint8_t* upload_ptr = sb->data.data();
+    const size_t dst_bytes = static_cast<size_t>(n_verts) * 20u;
+    if (src_stride != 20u || src_uv_off != 12u) {
+        if (tl.ground_compact_scratch.size() < dst_bytes) {
+            tl.ground_compact_scratch.resize(dst_bytes);
+        }
+        const uint8_t* src_p = sb->data.data();
+        uint8_t* dst_p = tl.ground_compact_scratch.data();
+        if (src_uv_off == 12u) {
+            for (uint32_t i = 0; i < n_verts; ++i) {
+                std::memcpy(dst_p + static_cast<size_t>(i) * 20u,
+                            src_p + static_cast<size_t>(i) * src_stride, 20u);
+            }
+        } else {
+            for (uint32_t i = 0; i < n_verts; ++i) {
+                const uint8_t* sv = src_p + static_cast<size_t>(i) * src_stride;
+                uint8_t* dv = dst_p + static_cast<size_t>(i) * 20u;
+                std::memcpy(dv, sv, 12u);
+                std::memcpy(dv + 12u, sv + src_uv_off, 8u);
+            }
+        }
+        upload_ptr = dst_p;
+    }
+    real_glBindBuffer(GL_ARRAY_BUFFER, tl.ground_mega_vbo);
+    tl.gl_array_buffer = tl.ground_mega_vbo;
+    tl.gl_vbo_known = true;
+    real_glBufferSubData(GL_ARRAY_BUFFER,
+                         static_cast<GLintptr>(base_v) * 20,
+                         static_cast<GLsizeiptr>(dst_bytes),
+                         upload_ptr);
+    tl.ground_mega_used_verts = base_v + n_verts;
+
+    sb->ground_mega_base_vert = base_v;
+    sb->ground_mega_vert_count = n_verts;
+    sb->ground_mega_gen = sb->data_gen;
+    sb->ground_mega_epoch = tl.ground_mega_epoch;
+    sb->ground_mega_src_stride = src_stride;
+    sb->ground_mega_uv_off = src_uv_off;
+    return true;
+}
+
 static void FlushBatch(FlushReason reason) {
     if (!tl.batch_active) {
         RestoreGameVAOIfNeeded();
@@ -2362,8 +2618,9 @@ static void FlushBatch(FlushReason reason) {
     }
 
     const bool is_gpu = tl.batch_is_gpu;
+    const bool is_ground = tl.batch_is_ground;
     const size_t n_gpu_draws = tl.gpu_draws_count;
-    const size_t n_verts = is_gpu ? tl.gpu_verts_count : tl.verts_count;
+    const size_t n_verts = (is_gpu || is_ground) ? tl.gpu_verts_count : tl.verts_count;
     const size_t n_idx = tl.indices_count;
     const bool all_linear = tl.batch_all_linear_tris;
     const int n_tex = tl.batch_tex_count;
@@ -2373,6 +2630,7 @@ static void FlushBatch(FlushReason reason) {
     tl.batch_active = false;
     tl.batch_all_linear_tris = true;
     tl.batch_is_gpu = false;
+    tl.batch_is_ground = false;
     tl.gpu_draws_count = 0;
     tl.gpu_verts_count = 0;
     tl.batch_tex_count = 0;
@@ -2380,6 +2638,66 @@ static void FlushBatch(FlushReason reason) {
     tl.last_mat_version = 0;
     tl.last_mat_slot = -1;
     tl.stats.flush_reasons[static_cast<int>(reason)]++;
+
+    if (is_ground) {
+        if (n_gpu_draws == 0 || !ps || ps->orig_prog == 0 || !tl.gpu_xform_ready || tl.ground_vao == 0) {
+            RestoreGameVAOIfNeeded();
+            ApplyDeferredStatesToGL();
+            SyncProgramToGL();
+            return;
+        }
+        EnsureBatchGLResources();
+        if (tl.gl_bound_internal_vao != tl.ground_vao) {
+            tl.batch_bind_vao_fn(tl.ground_vao);
+            tl.gl_batch_vao_bound = true;
+            tl.gl_bound_internal_vao = tl.ground_vao;
+        }
+        if (tl.ground_vao_pos_loc != ps->ground_pos_loc || tl.ground_vao_uv_loc != ps->ground_uv_loc) {
+            if (tl.ground_vao_pos_loc >= 0) real_glDisableVertexAttribArray(static_cast<GLuint>(tl.ground_vao_pos_loc));
+            if (tl.ground_vao_uv_loc >= 0) real_glDisableVertexAttribArray(static_cast<GLuint>(tl.ground_vao_uv_loc));
+            real_glBindBuffer(GL_ARRAY_BUFFER, tl.ground_mega_vbo);
+            tl.gl_array_buffer = tl.ground_mega_vbo;
+            tl.gl_vbo_known = true;
+            real_glEnableVertexAttribArray(static_cast<GLuint>(ps->ground_pos_loc));
+            real_glVertexAttribPointer(static_cast<GLuint>(ps->ground_pos_loc), 3, GL_FLOAT, GL_FALSE, 20, reinterpret_cast<const void*>(0));
+            real_glVertexAttribDivisor(static_cast<GLuint>(ps->ground_pos_loc), 0);
+            real_glEnableVertexAttribArray(static_cast<GLuint>(ps->ground_uv_loc));
+            real_glVertexAttribPointer(static_cast<GLuint>(ps->ground_uv_loc), 2, GL_FLOAT, GL_FALSE, 20, reinterpret_cast<const void*>(12));
+            real_glVertexAttribDivisor(static_cast<GLuint>(ps->ground_uv_loc), 0);
+            tl.ground_vao_pos_loc = ps->ground_pos_loc;
+            tl.ground_vao_uv_loc = ps->ground_uv_loc;
+        }
+        if (!tl.gl_prog_synced || tl.gl_program != ps->orig_prog) {
+            real_glUseProgram(ps->orig_prog);
+            tl.gl_program = ps->orig_prog;
+            tl.gl_prog_synced = true;
+        }
+        if (tl.use_angle_multi_draw_ground) {
+            real_glMultiDrawArraysANGLE(GL_TRIANGLES,
+                                        tl.gpu_firsts.data(),
+                                        tl.gpu_counts.data(),
+                                        static_cast<GLsizei>(n_gpu_draws));
+        } else {
+            real_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, tl.gpu_cmd_vbo);
+            real_glBufferData(GL_DRAW_INDIRECT_BUFFER,
+                              static_cast<GLsizeiptr>(n_gpu_draws * sizeof(DrawArraysIndirectCmd)),
+                              tl.gpu_cmds.data(), GL_STREAM_DRAW);
+            real_glMultiDrawArraysIndirectEXT(GL_TRIANGLES, nullptr, static_cast<GLsizei>(n_gpu_draws), 0);
+            real_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+        }
+        tl.stats.ground_batches_out++;
+        if (reason != FlushReason::KeyTex && reason != FlushReason::Capacity) {
+            RestoreGameVAOIfNeeded();
+        }
+        ApplyDeferredStatesToGL();
+        SyncProgramToGL();
+        if (profile_now) {
+            auto t1 = std::chrono::steady_clock::now();
+            tl.stats.flush_cpu_ns += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        }
+        return;
+    }
 
     const GLuint active_prog = (ps != nullptr) ? (is_gpu ? ps->gpu_prog.prog : ps->batch_prog) : 0;
     if ((is_gpu ? (n_gpu_draws == 0) : (n_verts == 0 || (!all_linear && n_idx == 0))) || !ps || active_prog == 0) {
@@ -2440,10 +2758,12 @@ static void FlushBatch(FlushReason reason) {
         real_glBufferData(GL_ARRAY_BUFFER,
                           static_cast<GLsizeiptr>(n_gpu_draws * sizeof(GpuDrawInstance)),
                           tl.gpu_insts.data(), GL_STREAM_DRAW);
-        real_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, tl.gpu_cmd_vbo);
-        real_glBufferData(GL_DRAW_INDIRECT_BUFFER,
-                          static_cast<GLsizeiptr>(n_gpu_draws * sizeof(DrawArraysIndirectCmd)),
-                          tl.gpu_cmds.data(), GL_STREAM_DRAW);
+        if (!tl.use_angle_multi_draw_anim) {
+            real_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, tl.gpu_cmd_vbo);
+            real_glBufferData(GL_DRAW_INDIRECT_BUFFER,
+                              static_cast<GLsizeiptr>(n_gpu_draws * sizeof(DrawArraysIndirectCmd)),
+                              tl.gpu_cmds.data(), GL_STREAM_DRAW);
+        }
     } else {
         const size_t vbytes = n_verts * sizeof(BatchVertex);
         const size_t elem_bytes = tl.use_uint32_indices ? sizeof(uint32_t) : sizeof(uint16_t);
@@ -2686,8 +3006,18 @@ static void FlushBatch(FlushReason reason) {
     uniforms_synced = true;
 
     if (is_gpu) {
-        real_glMultiDrawArraysIndirectEXT(GL_TRIANGLES, nullptr, static_cast<GLsizei>(n_gpu_draws), 0);
-        real_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+        if (tl.use_angle_multi_draw_anim) {
+            real_glMultiDrawArraysInstancedBaseInstanceANGLE(
+                GL_TRIANGLES,
+                tl.gpu_firsts.data(),
+                tl.gpu_counts.data(),
+                tl.gpu_inst_counts.data(),
+                tl.gpu_base_insts.data(),
+                static_cast<GLsizei>(n_gpu_draws));
+        } else {
+            real_glMultiDrawArraysIndirectEXT(GL_TRIANGLES, nullptr, static_cast<GLsizei>(n_gpu_draws), 0);
+            real_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+        }
         tl.stats.gpu_batches_out++;
     } else {
         const GLenum draw_idx_type = tl.use_uint32_indices ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
@@ -2812,7 +3142,30 @@ static FlushReason ClassifyKeyDiff(const BatchKey& a, const BatchKey& b) {
     return FlushReason::KeyParams;
 }
 
+static inline const float* EnsureCachedPV(ProgramState* ps) {
+    if (!ps->pv_cache_valid) {
+        Mat4Mul(ps->matrix_p, ps->matrix_v, ps->cached_mul_pv);
+        ps->pv_cache_valid = true;
+    }
+    return ps->cached_mul_pv;
+}
+
+static inline int ComputeEffectiveMaxTexSlots(const ProgramState* ps) {
+    int max_slots = ps->multi_tex_slots;
+    if (max_slots > g_tex_caps.dedicated_slots) {
+        const int u3 = ps->sampler_unit[3];
+        const int u4 = ps->sampler_unit[4];
+        const bool u3_conflict = (ps->b_sampler[3] >= 0) && (u3 == 0 || u3 == 1 || u3 == 2 || u3 == 5);
+        const bool u4_conflict = (ps->b_sampler[4] >= 0) && (u4 == 0 || u4 == 1 || u4 == 2 || u4 == 5);
+        if (u3_conflict || u4_conflict) {
+            max_slots = g_tex_caps.dedicated_slots;
+        }
+    }
+    return max_slots;
+}
+
 static inline void FillBatchKey(BatchKey& key, ProgramState* ps, bool is_skinned) {
+    key = BatchKey{};
     key.orig_prog = ps->orig_prog;
     memcpy(key.sampler_units, ps->sampler_unit, sizeof(key.sampler_units));
     if (ps->multi_tex_slots > 0) {
@@ -3393,6 +3746,122 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         return fallback_return();
     }
 
+    if (ps->kind == ShaderKind::Ground) {
+        static int s_gnd_reject_logs = 0;
+        const BatchMode gmode = static_cast<BatchMode>(g_batch_mode.load(std::memory_order_relaxed));
+        if (gmode == BatchMode::Off || gmode == BatchMode::Telemetry ||
+            is_indexed || mode != GL_TRIANGLES || count <= 0 || first < 0 ||
+            tl.bound_vao != 0 || ps->ground_pos_loc < 0 || ps->ground_uv_loc < 0 ||
+            ps->ground_pos_loc >= 16 || ps->ground_uv_loc >= 16) {
+            if (gmode != BatchMode::Off && gmode != BatchMode::Telemetry && s_gnd_reject_logs < 3) {
+                ++s_gnd_reject_logs;
+                LogMsg("[DSTBatch] Ground reject(1): prog=%u idx=%d mode=0x%x first=%d cnt=%d vao=%u pos_loc=%d uv_loc=%d",
+                       ps->orig_prog, is_indexed ? 1 : 0, mode, first, count, tl.bound_vao,
+                       ps->ground_pos_loc, ps->ground_uv_loc);
+            }
+            FlushBatch(FlushReason::NonPigOrOther);
+            return fallback_return();
+        }
+        if (!tl.gl_res_initialized) {
+            EnsureBatchGLResources();
+        }
+        if (!tl.gpu_xform_ready || tl.ground_vao == 0 || !tl.ground_batch_enabled) {
+            FlushBatch(FlushReason::NonPigOrOther);
+            return fallback_return();
+        }
+        const AttribDesc& pos_a = tl.vao0.attribs[ps->ground_pos_loc];
+        const AttribDesc& uv_a = tl.vao0.attribs[ps->ground_uv_loc];
+        const uint32_t g_stride = static_cast<uint32_t>(pos_a.stride);
+        const uintptr_t uv_off_raw = reinterpret_cast<uintptr_t>(uv_a.ptr);
+        const uint32_t g_uv_off = (uv_off_raw <= 64u) ? static_cast<uint32_t>(uv_off_raw) : 0u;
+        if (!pos_a.enabled || !uv_a.enabled || pos_a.vbo == 0 || pos_a.vbo != uv_a.vbo ||
+            pos_a.size != 3 || pos_a.type != GL_FLOAT || pos_a.normalized != GL_FALSE ||
+            g_stride < 20u || g_stride > 64u || (g_stride & 3u) != 0u || pos_a.ptr != nullptr ||
+            uv_a.size != 2 || uv_a.type != GL_FLOAT || uv_a.normalized != GL_FALSE ||
+            static_cast<uint32_t>(uv_a.stride) != g_stride ||
+            g_uv_off < 12u || g_uv_off + 8u > g_stride || (g_uv_off & 3u) != 0u) {
+            if (s_gnd_reject_logs < 3) {
+                ++s_gnd_reject_logs;
+                LogMsg("[DSTBatch] Ground reject(2): prog=%u pos(en=%d vbo=%u sz=%d ty=0x%x st=%d ptr=%zu) uv(en=%d vbo=%u sz=%d ty=0x%x st=%d ptr=%zu)",
+                       ps->orig_prog, pos_a.enabled ? 1 : 0, pos_a.vbo, pos_a.size, pos_a.type, pos_a.stride,
+                       static_cast<size_t>(reinterpret_cast<uintptr_t>(pos_a.ptr)),
+                       uv_a.enabled ? 1 : 0, uv_a.vbo, uv_a.size, uv_a.type, uv_a.stride,
+                       static_cast<size_t>(reinterpret_cast<uintptr_t>(uv_a.ptr)));
+            }
+            FlushBatch(FlushReason::NonPigOrOther);
+            return fallback_return();
+        }
+        ShadowBuffer* sb = FindShadowBufferFast(pos_a.vbo);
+        if (!sb || sb->mega_dynamic) {
+            if (s_gnd_reject_logs < 3) {
+                ++s_gnd_reject_logs;
+                LogMsg("[DSTBatch] Ground reject(3): prog=%u vbo=%u sb=%p dyn=%d bytes=%zu",
+                       ps->orig_prog, pos_a.vbo, static_cast<void*>(sb),
+                       sb ? (sb->mega_dynamic ? 1 : 0) : -1, sb ? sb->data.size() : 0u);
+            }
+            FlushBatch(FlushReason::NonPigOrOther);
+            return fallback_return();
+        }
+        const uint32_t req_verts = static_cast<uint32_t>(first) + static_cast<uint32_t>(count);
+        if (sb->ground_mega_gen != sb->data_gen || sb->ground_mega_epoch != tl.ground_mega_epoch ||
+            sb->ground_mega_src_stride != g_stride || sb->ground_mega_uv_off != g_uv_off ||
+            req_verts > sb->ground_mega_vert_count) {
+            EnsureGroundMegaVboResident(sb, g_stride, g_uv_off, req_verts);
+        }
+        if (sb->ground_mega_gen != sb->data_gen || sb->ground_mega_epoch != tl.ground_mega_epoch ||
+            sb->ground_mega_src_stride != g_stride || sb->ground_mega_uv_off != g_uv_off ||
+            req_verts > sb->ground_mega_vert_count) {
+            if (s_gnd_reject_logs < 3) {
+                ++s_gnd_reject_logs;
+                LogMsg("[DSTBatch] Ground reject(4): prog=%u vbo=%u bytes=%zu stride=%u first=%d cnt=%d res_v=%u",
+                       ps->orig_prog, pos_a.vbo, sb->data.size(), g_stride, first, count, sb->ground_mega_vert_count);
+            }
+            FlushBatch(FlushReason::NonPigOrOther);
+            return fallback_return();
+        }
+        if (tl.batch_active && (!tl.batch_is_ground || tl.batch_ps != ps)) {
+            FlushBatch(FlushReason::KeyProg);
+        }
+        if (tl.batch_active && tl.gpu_draws_count + 1u > MAX_GPU_BATCH_DRAWS) {
+            FlushBatch(FlushReason::Capacity);
+        }
+        if (tl.gpu_cmds.size() < MAX_GPU_BATCH_DRAWS) {
+            tl.EnsureScratchBuffers();
+        }
+        if (!tl.batch_active) {
+            if (tl.deferred_state_mask != 0) {
+                ApplyDeferredStatesToGL();
+            }
+            tl.batch_active = true;
+            tl.batch_is_ground = true;
+            tl.batch_is_gpu = false;
+            tl.batch_ps = ps;
+            tl.gpu_draws_count = 0;
+            tl.gpu_verts_count = 0;
+        }
+        const size_t d_idx = tl.gpu_draws_count++;
+        const uint32_t g_first = sb->ground_mega_base_vert + static_cast<uint32_t>(first);
+        if (tl.use_angle_multi_draw_ground) {
+            tl.gpu_firsts[d_idx] = static_cast<GLint>(g_first);
+            tl.gpu_counts[d_idx] = count;
+        } else {
+            tl.gpu_cmds[d_idx] = DrawArraysIndirectCmd{
+                static_cast<GLuint>(count),
+                1u,
+                g_first,
+                0u
+            };
+        }
+        tl.gpu_verts_count += static_cast<size_t>(count);
+        tl.last_ground_draw_count = count;
+        tl.stats.path_ground_draws++;
+        return true;
+    }
+
+    if (tl.batch_active && tl.batch_is_ground) {
+        FlushBatch(FlushReason::KeyProg);
+    }
+
     tl.stats.anim_draws_in++;
     tl.stats.kind_in[static_cast<int>(ps->kind)]++;
 
@@ -3522,7 +3991,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
         }
     }
 
-    BatchKey key;
+    BatchKey& key = tl.scratch_key;
     if (!key_unchanged) {
         FillBatchKey(key, ps, is_skinned);
         if (tl.batch_active) {
@@ -3640,7 +4109,7 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
             const int saved_last_mat_slot = tl.last_mat_slot;
             const uint64_t saved_last_mat_version = tl.last_mat_version;
 
-            uint8_t out_m_u8 = 0;
+            uint8_t out_m_u8 = (ps->kind == ShaderKind::AnimBloom) ? kBloomMaskMatSlot : 0u;
             if (use_multi_mat) {
                 int mat_slot = -1;
                 if (tl.last_mat_slot >= 0 && tl.last_mat_version == ps->mat_version) {
@@ -3701,12 +4170,18 @@ static bool TryBatchDraw(bool is_indexed, GLenum mode, GLint first, GLsizei coun
 
             const size_t d_idx = tl.gpu_draws_count++;
             const float* mw = ps->matrix_w;
-            tl.gpu_cmds[d_idx] = DrawArraysIndirectCmd{
-                static_cast<GLuint>(count),
-                1u,
-                vbo_sb->mega_base_vert + gpu_v_first,
-                static_cast<GLuint>(d_idx)
-            };
+            const uint32_t a_first = vbo_sb->mega_base_vert + gpu_v_first;
+            if (tl.use_angle_multi_draw_anim) {
+                tl.gpu_firsts[d_idx] = static_cast<GLint>(a_first);
+                tl.gpu_counts[d_idx] = count;
+            } else {
+                tl.gpu_cmds[d_idx] = DrawArraysIndirectCmd{
+                    static_cast<GLuint>(count),
+                    1u,
+                    a_first,
+                    static_cast<GLuint>(d_idx)
+                };
+            }
             tl.gpu_insts[d_idx] = GpuDrawInstance{
                 mw[0], mw[4], mw[12],
                 mw[1], mw[5], mw[13],
@@ -4445,6 +4920,9 @@ void OnContextReset() {
 
     tl.gl_res_initialized = false;
     tl.gpu_xform_ready = false;
+    tl.use_angle_multi_draw_anim = false;
+    tl.use_angle_multi_draw_ground = false;
+    tl.batch_is_ground = false;
     tl.use_dynamic_subdata = false;
     tl.use_uint32_indices = true;
     tl.max_batch_verts = MAX_BATCH_VERTS_U32;
@@ -4462,6 +4940,14 @@ void OnContextReset() {
     tl.mega_vbo_cap_verts = 0;
     tl.mega_vbo_used_verts = 0;
     if (++tl.mega_vbo_epoch == 0) tl.mega_vbo_epoch = 1;
+    tl.ground_vao = 0;
+    tl.ground_mega_vbo = 0;
+    tl.ground_vao_pos_loc = -1;
+    tl.ground_vao_uv_loc = -1;
+    tl.ground_mega_cap_verts = 0;
+    tl.ground_mega_used_verts = 0;
+    if (++tl.ground_mega_epoch == 0) tl.ground_mega_epoch = 1;
+    tl.last_ground_draw_count = 0;
     g_tex_caps.ResetWithoutGL();
     tl.dxt5_atlas.ResetWithoutGL();
     tl.rt_atlas.ResetWithoutGL();
@@ -4523,6 +5009,90 @@ bool IsStandardAnimVao0State() {
            a.normalized == GL_FALSE && a.stride == 16 && a.ptr == nullptr;
 }
 
+bool IsGroundBatchActive(GLuint gl_prog) {
+    return tl.batch_active && tl.batch_is_ground && tl.batch_ps && tl.batch_ps->orig_prog == gl_prog;
+}
+
+GLsizei GetLastGroundDrawCount() {
+    return tl.last_ground_draw_count;
+}
+
+bool TryFastGroundGpuDraw(GLuint gl_prog, GLuint gl_vbo, GLint first, GLsizei count) {
+    if (!tl.batch_active || !tl.batch_is_ground || !tl.batch_ps ||
+        tl.batch_ps->orig_prog != gl_prog || gl_vbo == 0 || count <= 0 || first < 0 ||
+        tl.bound_vao != 0 || tl.deferred_state_mask != 0) {
+        return false;
+    }
+    ShadowBuffer* sb = FindShadowBufferFast(gl_vbo);
+    if (!sb || sb->mega_dynamic) {
+        return false;
+    }
+    const uint32_t req_verts = static_cast<uint32_t>(first) + static_cast<uint32_t>(count);
+    if (sb->ground_mega_gen != sb->data_gen || sb->ground_mega_epoch != tl.ground_mega_epoch ||
+        req_verts > sb->ground_mega_vert_count) {
+        EnsureGroundMegaVboResident(sb, 0u, 0u, req_verts);
+    }
+    if (sb->ground_mega_gen != sb->data_gen || sb->ground_mega_epoch != tl.ground_mega_epoch ||
+        req_verts > sb->ground_mega_vert_count) {
+        return false;
+    }
+    if (!tl.batch_active || !tl.batch_is_ground) {
+        return false; // epoch reset flushed the active ground batch
+    }
+    if (tl.gpu_draws_count + 1u > MAX_GPU_BATCH_DRAWS) {
+        FlushBatch(FlushReason::Capacity);
+        if (!tl.batch_active) {
+            tl.batch_active = true;
+            tl.batch_is_ground = true;
+            tl.batch_is_gpu = false;
+            tl.batch_ps = FindProgramState(gl_prog);
+            tl.gpu_draws_count = 0;
+            tl.gpu_verts_count = 0;
+        }
+    }
+    if (tl.gpu_cmds.size() < MAX_GPU_BATCH_DRAWS) {
+        tl.EnsureScratchBuffers();
+    }
+
+    // Keep deferred VBO / VAO0 shadow state consistent for any later unbatched draw.
+    if (!tl.vbo_synced || tl.bound_vbo != gl_vbo) {
+        tl.bound_vbo = gl_vbo;
+        tl.vbo_synced = true;
+        tl.stats.suppressed_gl_calls++;
+    }
+    const GLint pos_loc = tl.batch_ps->ground_pos_loc;
+    const GLint uv_loc = tl.batch_ps->ground_uv_loc;
+    if (pos_loc >= 0 && pos_loc < 16 && tl.vao0.attribs[pos_loc].vbo != gl_vbo) {
+        tl.vao0.attribs[pos_loc].vbo = gl_vbo;
+        tl.vao0.dirty_ptr_mask |= static_cast<uint16_t>(1u << pos_loc);
+        tl.stats.suppressed_gl_calls++;
+    }
+    if (uv_loc >= 0 && uv_loc < 16 && tl.vao0.attribs[uv_loc].vbo != gl_vbo) {
+        tl.vao0.attribs[uv_loc].vbo = gl_vbo;
+        tl.vao0.dirty_ptr_mask |= static_cast<uint16_t>(1u << uv_loc);
+        tl.stats.suppressed_gl_calls++;
+    }
+
+    const size_t d_idx = tl.gpu_draws_count++;
+    const uint32_t g_first = sb->ground_mega_base_vert + static_cast<uint32_t>(first);
+    if (tl.use_angle_multi_draw_ground) {
+        tl.gpu_firsts[d_idx] = static_cast<GLint>(g_first);
+        tl.gpu_counts[d_idx] = count;
+    } else {
+        tl.gpu_cmds[d_idx] = DrawArraysIndirectCmd{
+            static_cast<GLuint>(count),
+            1u,
+            g_first,
+            0u
+        };
+    }
+    tl.gpu_verts_count += static_cast<size_t>(count);
+    tl.last_ground_draw_count = count;
+    tl.stats.total_gl_draws++;
+    tl.stats.path_ground_draws++;
+    return true;
+}
+
 bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor, GLint first, GLsizei count) {
     if (count <= 0 || first < 0 || !mw_rowmajor || gl_prog == 0 || gl_vbo == 0) return false;
     if (tl.bound_vao != 0) return false;
@@ -4541,7 +5111,8 @@ bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor,
         tl.bound_ps = ps;
     }
     if (!ps || (ps->kind != ShaderKind::Anim && ps->kind != ShaderKind::AnimBloom) ||
-        ps->gpu_prog.prog == 0 || ps->multi_tex_slots <= 0 || ps->orig_pos2d_uv_loc != 0) {
+        ps->gpu_prog.prog == 0 || ps->multi_tex_slots <= 0 || ps->orig_pos2d_uv_loc != 0 ||
+        ps->float_params[2] > 0.0f) {
         return false;
     }
 
@@ -4599,32 +5170,75 @@ bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor,
     if (tl.deferred_state_mask != 0) {
         FlushBatch(FlushReason::StateChange);
     }
-
-    bool key_unchanged = false;
-    if (tl.batch_active && tl.batch_ps == ps && tl.batch_key_version == ps->batch_key_version) {
-        const int u3 = ps->sampler_unit[3];
-        const int u4 = ps->sampler_unit[4];
-        const GLuint t3 = (ps->b_sampler[3] >= 0 && u3 >= 0 && u3 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[u3] : 0;
-        const GLuint t4 = (ps->b_sampler[4] >= 0 && u4 >= 0 && u4 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[u4] : 0;
-        key_unchanged = (t3 == tl.batch_key.textures[3] && t4 == tl.batch_key.textures[4]);
+    if (tl.batch_active && !tl.batch_is_gpu) {
+        FlushBatch(tl.batch_is_ground ? FlushReason::KeyProg : FlushReason::StateChange);
     }
 
-    BatchKey key;
-    if (!key_unchanged) {
-        FillBatchKey(key, ps, false);
-        if (tl.batch_active) {
+    bool key_unchanged = false;
+    bool key_filled = false;
+    bool merged_bloom_into_anim = false;
+    ProgramState* upgraded_from_bloom_ps = nullptr;
+    BatchKey& upgraded_from_bloom_key = tl.scratch_bloom_key;
+    uint64_t upgraded_from_bloom_key_ver = 0;
+    BatchKey& key = tl.scratch_key;
+
+    if (tl.batch_active && tl.batch_ps == ps) {
+        if (tl.batch_key_version == ps->batch_key_version) {
+            const int u3 = ps->sampler_unit[3];
+            const int u4 = ps->sampler_unit[4];
+            const GLuint t3 = (ps->b_sampler[3] >= 0 && u3 >= 0 && u3 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[u3] : 0;
+            const GLuint t4 = (ps->b_sampler[4] >= 0 && u4 >= 0 && u4 < kMaxTrackedTexUnits) ? tl.bound_tex_2d[u4] : 0;
+            key_unchanged = (t3 == tl.batch_key.textures[3] && t4 == tl.batch_key.textures[4]);
+        }
+        if (!key_unchanged) {
+            FillBatchKey(key, ps, false);
+            key_filled = true;
             if (!(tl.batch_key == key)) {
                 FlushBatch(ClassifyKeyDiff(tl.batch_key, key));
             } else {
                 tl.batch_key_version = ps->batch_key_version;
+                key_unchanged = true;
             }
+        }
+    } else if (tl.batch_active && tl.batch_ps != nullptr) {
+        // Cross-program merge for bloom pass: anim (prog 28) <-> anim_bloom (prog 58) with matching PV.
+        if (tl.batch_ps->kind == ShaderKind::Anim && ps->kind == ShaderKind::AnimBloom &&
+            tl.batch_ps->multi_mat_slots > 0 &&
+            ps->is_triple_atlas == tl.batch_ps->is_triple_atlas &&
+            memcmp(EnsureCachedPV(ps), tl.batch_key.batch_pv, sizeof(tl.batch_key.batch_pv)) == 0) {
+            merged_bloom_into_anim = true;
+        } else if (tl.batch_ps->kind == ShaderKind::AnimBloom && ps->kind == ShaderKind::Anim &&
+                   ps->multi_mat_slots > 0 &&
+                   ps->is_triple_atlas == tl.batch_ps->is_triple_atlas &&
+                   tl.batch_tex_count <= ComputeEffectiveMaxTexSlots(ps) &&
+                   memcmp(EnsureCachedPV(ps), tl.batch_key.batch_pv, sizeof(tl.batch_key.batch_pv)) == 0) {
+            // Upgrade active AnimBloom batch in-place to Anim (prior bloom draws already carry m = kBloomMaskMatSlot).
+            upgraded_from_bloom_ps = tl.batch_ps;
+            upgraded_from_bloom_key = tl.batch_key;
+            upgraded_from_bloom_key_ver = tl.batch_key_version;
+            FillBatchKey(key, ps, false);
+            key_filled = true;
+            tl.batch_ps = ps;
+            tl.batch_key = key;
+            tl.batch_key_version = ps->batch_key_version;
+            tl.batch_mat_count = 0;
+            tl.last_mat_slot = -1;
+            tl.last_mat_version = 0;
+        } else {
+            FillBatchKey(key, ps, false);
+            key_filled = true;
+            FlushBatch(ClassifyKeyDiff(tl.batch_key, key));
         }
     }
 
-    if (tl.batch_active && !tl.batch_is_gpu) {
-        FlushBatch(FlushReason::StateChange);
-    }
     if (tl.batch_active && tl.gpu_draws_count + 1u > MAX_GPU_BATCH_DRAWS) {
+        if (upgraded_from_bloom_ps != nullptr) {
+            tl.batch_ps = upgraded_from_bloom_ps;
+            tl.batch_key = upgraded_from_bloom_key;
+            tl.batch_key_version = upgraded_from_bloom_key_ver;
+            upgraded_from_bloom_ps = nullptr;
+        }
+        merged_bloom_into_anim = false;
         FlushBatch(FlushReason::Capacity);
     }
     if (tl.gpu_insts.size() < MAX_GPU_BATCH_DRAWS || tl.tex_slot_stamp.empty()) {
@@ -4643,16 +5257,7 @@ bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor,
     };
 
     const bool use_multi_mat = (ps->multi_mat_slots > 0);
-    int max_slots = ps->multi_tex_slots;
-    if (max_slots > g_tex_caps.dedicated_slots) {
-        const int u3 = ps->sampler_unit[3];
-        const int u4 = ps->sampler_unit[4];
-        const bool u3_conflict = (ps->b_sampler[3] >= 0) && (u3 == 0 || u3 == 1 || u3 == 2 || u3 == 5);
-        const bool u4_conflict = (ps->b_sampler[4] >= 0) && (u4 == 0 || u4 == 1 || u4 == 2 || u4 == 5);
-        if (u3_conflict || u4_conflict) {
-            max_slots = g_tex_caps.dedicated_slots;
-        }
-    }
+    int max_slots = ComputeEffectiveMaxTexSlots(merged_bloom_into_anim ? tl.batch_ps : ps);
 
     uint8_t os_mask = vbo_sb->mega_os_mask;
     if (os_mask > 1u && !vbo_sb->mega_chunk_os_mask.empty()) {
@@ -4670,13 +5275,18 @@ bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor,
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!tl.batch_active) {
+            if (!key_filled) {
+                FillBatchKey(key, ps, false);
+                key_filled = true;
+            }
+            merged_bloom_into_anim = false;
+            upgraded_from_bloom_ps = nullptr;
+            max_slots = ComputeEffectiveMaxTexSlots(ps);
             tl.batch_active = true;
             tl.batch_is_gpu = true;
             tl.batch_ps = ps;
-            if (!key_unchanged) {
-                tl.batch_key = key;
-                tl.batch_key_version = ps->batch_key_version;
-            }
+            tl.batch_key = key;
+            tl.batch_key_version = ps->batch_key_version;
             tl.gpu_draws_count = 0;
             tl.gpu_verts_count = 0;
             tl.batch_tex_count = 0;
@@ -4691,7 +5301,7 @@ bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor,
         const int saved_last_mat_slot = tl.last_mat_slot;
         const uint64_t saved_last_mat_version = tl.last_mat_version;
 
-        uint8_t out_m_u8 = 0;
+        uint8_t out_m_u8 = (ps->kind == ShaderKind::AnimBloom) ? kBloomMaskMatSlot : 0u;
         if (use_multi_mat) {
             int mat_slot = -1;
             if (tl.last_mat_slot >= 0 && tl.last_mat_version == ps->mat_version) {
@@ -4742,6 +5352,12 @@ bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor,
         }
 
         if (tex_overflow) {
+            if (upgraded_from_bloom_ps != nullptr) {
+                tl.batch_ps = upgraded_from_bloom_ps;
+                tl.batch_key = upgraded_from_bloom_key;
+                tl.batch_key_version = upgraded_from_bloom_key_ver;
+                upgraded_from_bloom_ps = nullptr;
+            }
             tl.batch_tex_count = saved_tex_count;
             tl.batch_mat_count = saved_mat_count;
             tl.last_mat_slot = saved_last_mat_slot;
@@ -4751,12 +5367,18 @@ bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor,
         }
 
         const size_t d_idx = tl.gpu_draws_count++;
-        tl.gpu_cmds[d_idx] = DrawArraysIndirectCmd{
-            static_cast<GLuint>(count),
-            1u,
-            vbo_sb->mega_base_vert + gpu_v_first,
-            static_cast<GLuint>(d_idx)
-        };
+        const uint32_t a_first = vbo_sb->mega_base_vert + gpu_v_first;
+        if (tl.use_angle_multi_draw_anim) {
+            tl.gpu_firsts[d_idx] = static_cast<GLint>(a_first);
+            tl.gpu_counts[d_idx] = count;
+        } else {
+            tl.gpu_cmds[d_idx] = DrawArraysIndirectCmd{
+                static_cast<GLuint>(count),
+                1u,
+                a_first,
+                static_cast<GLuint>(d_idx)
+            };
+        }
         // Row-major MatrixW maps directly to the 3 affine rows without a 4x4 transpose!
         tl.gpu_insts[d_idx] = GpuDrawInstance{
             mw_rowmajor[0], mw_rowmajor[1], mw_rowmajor[3],
@@ -4889,8 +5511,10 @@ void OnEndOfFrame() {
                 tl.stats.path_idx_draws = 0;
                 tl.stats.path_gpu_draws = 0;
                 tl.stats.path_eng_fast_draws = 0;
+                tl.stats.path_ground_draws = 0;
                 tl.stats.linear_batches_out = 0;
                 tl.stats.gpu_batches_out = 0;
+                tl.stats.ground_batches_out = 0;
                 tl.stats.unbatched_da = 0;
                 tl.stats.unbatched_de = 0;
                 tl.stats.buf_data_calls = 0;
@@ -4947,9 +5571,9 @@ void OnEndOfFrame() {
         }
 
         LogMsg("[DSTBatch] mode=%s | FPS=%.1f | total_draws/f=%.1f | anim_in/f=%.1f "
-               "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f (gpu_b=%.0f,lin_b=%.0f) | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f%s | "
+               "(anim=%.0f, skin=%.0f, bloom=%.0f, bloom_skin=%.0f) | batched_in/f=%.1f -> batches_out/f=%.1f (gpu_b=%.0f,gnd_b=%.0f,lin_b=%.0f) | saved/f=%.1f | avg_tex/b=%.2f | avg_mat/b=%.2f%s | "
                "suppressed_gl/f=%.1f | batch_cpu_ms/f=%.3f | flush_ms/f=%.3f | avg_verts=%.1f | "
-               "paths(gpu=%.0f,eng=%.0f,q=%.0f,lin=%.0f,idx=%.0f,unb_da=%.0f,unb_de=%.0f) | buf(data=%.0f,del=%.0f) | "
+               "paths(gpu=%.0f,eng=%.0f,gnd=%.0f,q=%.0f,lin=%.0f,idx=%.0f,unb_da=%.0f,unb_de=%.0f) | buf(data=%.0f,del=%.0f) | "
                "flushes(prog=%.0f,tex=%.0f,pv=%.0f,col=%.0f,par=%.0f,cap=%.0f,st=%.0f,oth=%.0f,eof=%.0f)",
                ModeName(cur_mode),
                fps,
@@ -4962,6 +5586,7 @@ void OnEndOfFrame() {
                tl.stats.batched_draws_in / f,
                tl.stats.pig_batches_out / f,
                tl.stats.gpu_batches_out / f,
+               tl.stats.ground_batches_out / f,
                tl.stats.linear_batches_out / f,
                saved / f,
                avg_tex,
@@ -4973,6 +5598,7 @@ void OnEndOfFrame() {
                avg_v,
                tl.stats.path_gpu_draws / f,
                tl.stats.path_eng_fast_draws / f,
+               tl.stats.path_ground_draws / f,
                tl.stats.path_quad_draws / f,
                tl.stats.path_lin_draws / f,
                tl.stats.path_idx_draws / f,
@@ -5003,8 +5629,10 @@ void OnEndOfFrame() {
         tl.stats.path_idx_draws = 0;
         tl.stats.path_gpu_draws = 0;
         tl.stats.path_eng_fast_draws = 0;
+        tl.stats.path_ground_draws = 0;
         tl.stats.linear_batches_out = 0;
         tl.stats.gpu_batches_out = 0;
+        tl.stats.ground_batches_out = 0;
         tl.stats.unbatched_da = 0;
         tl.stats.unbatched_de = 0;
         tl.stats.buf_data_calls = 0;
@@ -5039,6 +5667,9 @@ void DST_GL_APIENTRY Hook_glBindTexture(GLenum target, GLuint texture) {
         if (tl.tex_synced[tl.active_tex_unit] && tl.bound_tex_2d[tl.active_tex_unit] == texture) {
             tl.stats.suppressed_gl_calls++;
             return;
+        }
+        if (tl.batch_active && tl.batch_is_ground) {
+            FlushBatch(FlushReason::KeyTex);
         }
         tl.bound_tex_2d[tl.active_tex_unit] = texture;
         tl.tex_synced[tl.active_tex_unit] = true;
@@ -5240,7 +5871,20 @@ void DST_GL_APIENTRY Hook_glLinkProgram(GLuint program) {
         ps->gpu_prog.last_mat_cxform_cnt = 0;
         ++ps->batch_key_version;
         ++ps->mat_version;
-        if (k != ShaderKind::Unknown) {
+        ps->ground_pos_loc = -1;
+        ps->ground_uv_loc = -1;
+        ps->ground_mw_loc = -1;
+        ps->ground_mpvw_loc = -1;
+        ps->ground_mw_valid = false;
+        ps->ground_mpvw_valid = false;
+        if (k == ShaderKind::Ground) {
+            ps->ground_pos_loc = real_glGetAttribLocation(program, "POSITION");
+            ps->ground_uv_loc = real_glGetAttribLocation(program, "TEXCOORD0");
+            ps->ground_mw_loc = real_glGetUniformLocation(program, "MatrixW");
+            ps->ground_mpvw_loc = real_glGetUniformLocation(program, "MatrixPVW");
+            LogMsg("[DSTBatch] Recognized program %u as ground (POS=%d, UV=%d, MW=%d, MPVW=%d)",
+                   program, ps->ground_pos_loc, ps->ground_uv_loc, ps->ground_mw_loc, ps->ground_mpvw_loc);
+        } else if (IsAnimKind(k)) {
             if (ps->batch_prog) {
                 if (tl.gl_program == ps->batch_prog) {
                     tl.gl_program = 0;
@@ -5329,10 +5973,13 @@ void DST_GL_APIENTRY Hook_glUseProgram(GLuint program) {
         tl.stats.suppressed_gl_calls++;
         return;
     }
+    if (tl.batch_active && tl.batch_is_ground) {
+        FlushBatch(FlushReason::KeyProg);
+    }
     tl.bound_program = program;
     tl.bound_ps = FindProgramState(program);
     tl.prog_synced = true;
-    const bool is_non_anim = (!tl.bound_ps || tl.bound_ps->kind == ShaderKind::Unknown);
+    const bool is_non_anim = (!tl.bound_ps || !IsAnimKind(tl.bound_ps->kind));
     if (!tl.batch_active) {
         if (is_non_anim) {
             RestoreGameVAOIfNeeded();
@@ -5362,7 +6009,7 @@ static bool DeferUniformInt(GLint loc, GLsizei count, const GLint* v) {
         ps = FindProgramState(tl.bound_program);
         tl.bound_ps = ps;
     }
-    if (!ps || ps->kind == ShaderKind::Unknown || loc < 0 || !v || count <= 0) return false;
+    if (!ps || !IsAnimKind(ps->kind) || loc < 0 || !v || count <= 0) return false;
     ProgramState::UTag tag = ps->LookupLoc(loc);
     int t = static_cast<int>(tag);
     int s0 = static_cast<int>(ProgramState::UTag::Sampler0);
@@ -5390,7 +6037,7 @@ static bool DeferUniformFloat(GLint loc, int vec_size, GLsizei count, const GLfl
         ps = FindProgramState(tl.bound_program);
         tl.bound_ps = ps;
     }
-    if (!ps || ps->kind == ShaderKind::Unknown || loc < 0 || !v || count <= 0) return false;
+    if (!ps || !IsAnimKind(ps->kind) || loc < 0 || !v || count <= 0) return false;
     ProgramState::UTag tag = ps->LookupLoc(loc);
     if (tag == ProgramState::UTag::None) return false;
 
@@ -5465,6 +6112,7 @@ static bool DeferUniformFloat(GLint loc, int vec_size, GLsizei count, const GLfl
 void DST_GL_APIENTRY Hook_glUniform1i(GLint location, GLint v0) {
     dst::host::EnsureInitFast();
     if (DeferUniformInt(location, 1, &v0)) return;
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     real_glUniform1i(location, v0);
 }
@@ -5472,24 +6120,28 @@ void DST_GL_APIENTRY Hook_glUniform1i(GLint location, GLint v0) {
 void DST_GL_APIENTRY Hook_glUniform1iv(GLint location, GLsizei count, const GLint* value) {
     dst::host::EnsureInitFast();
     if (DeferUniformInt(location, count, value)) return;
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     real_glUniform1iv(location, count, value);
 }
 
 void DST_GL_APIENTRY Hook_glUniform1f(GLint location, GLfloat v0) {
     dst::host::EnsureInitFast();
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     if (real_glUniform1f) real_glUniform1f(location, v0);
 }
 
 void DST_GL_APIENTRY Hook_glUniform1fv(GLint location, GLsizei count, const GLfloat* value) {
     dst::host::EnsureInitFast();
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     if (real_glUniform1fv) real_glUniform1fv(location, count, value);
 }
 
 void DST_GL_APIENTRY Hook_glUniform2fv(GLint location, GLsizei count, const GLfloat* value) {
     dst::host::EnsureInitFast();
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     if (real_glUniform2fv) real_glUniform2fv(location, count, value);
 }
@@ -5498,6 +6150,7 @@ void DST_GL_APIENTRY Hook_glUniform3f(GLint location, GLfloat v0, GLfloat v1, GL
     dst::host::EnsureInitFast();
     float arr[3] = {v0, v1, v2};
     if (DeferUniformFloat(location, 3, 1, arr)) return;
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     if (real_glUniform3f) real_glUniform3f(location, v0, v1, v2);
 }
@@ -5505,6 +6158,7 @@ void DST_GL_APIENTRY Hook_glUniform3f(GLint location, GLfloat v0, GLfloat v1, GL
 void DST_GL_APIENTRY Hook_glUniform3fv(GLint location, GLsizei count, const GLfloat* value) {
     dst::host::EnsureInitFast();
     if (DeferUniformFloat(location, 3, count, value)) return;
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     real_glUniform3fv(location, count, value);
 }
@@ -5513,6 +6167,7 @@ void DST_GL_APIENTRY Hook_glUniform4f(GLint location, GLfloat v0, GLfloat v1, GL
     dst::host::EnsureInitFast();
     float arr[4] = {v0, v1, v2, v3};
     if (DeferUniformFloat(location, 4, 1, arr)) return;
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     if (real_glUniform4f) real_glUniform4f(location, v0, v1, v2, v3);
 }
@@ -5520,6 +6175,7 @@ void DST_GL_APIENTRY Hook_glUniform4f(GLint location, GLfloat v0, GLfloat v1, GL
 void DST_GL_APIENTRY Hook_glUniform4fv(GLint location, GLsizei count, const GLfloat* value) {
     dst::host::EnsureInitFast();
     if (DeferUniformFloat(location, 4, count, value)) return;
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     real_glUniform4fv(location, count, value);
 }
@@ -5531,31 +6187,59 @@ void DST_GL_APIENTRY Hook_glUniformMatrix4fv(GLint location, GLsizei count, GLbo
         ps = FindProgramState(tl.bound_program);
         tl.bound_ps = ps;
     }
-    if (ps && ps->kind != ShaderKind::Unknown && location >= 0 && value && count >= 1 && transpose == GL_FALSE) {
-        ProgramState::UTag tag = ps->LookupLoc(location);
-        if (tag != ProgramState::UTag::None) {
-            auto cache_mat = [&](float* dst, uint32_t bit, bool invalidate_pv, bool bump_key) {
-                if ((ps->init_mask & bit) == 0 || memcmp(dst, value, 16 * sizeof(float)) != 0) {
-                    memcpy(dst, value, 16 * sizeof(float));
-                    ps->init_mask |= bit;
-                    ps->dirty_mask |= bit;
-                    if (invalidate_pv) ps->pv_cache_valid = false;
-                    if (bump_key) ++ps->batch_key_version;
-                    if (bit == DIRTY_COLOUR_XFORM) ++ps->mat_version;
+    if (ps && location >= 0 && value && count == 1 && transpose == GL_FALSE) {
+        if (ps->kind == ShaderKind::Ground) {
+            if (location == ps->ground_mw_loc) {
+                if (ps->ground_mw_valid && memcmp(ps->ground_last_mw, value, 16 * sizeof(float)) == 0) {
+                    tl.stats.suppressed_gl_calls++;
+                    return;
                 }
-                tl.stats.suppressed_gl_calls++;
-            };
-            switch (tag) {
-                case ProgramState::UTag::MatrixP: cache_mat(ps->matrix_p, DIRTY_MATRIX_P, true, true); return;
-                case ProgramState::UTag::MatrixV: cache_mat(ps->matrix_v, DIRTY_MATRIX_V, true, true); return;
-                case ProgramState::UTag::MatrixW: cache_mat(ps->matrix_w, DIRTY_MATRIX_W, false, false); return;
-                case ProgramState::UTag::PV: cache_mat(ps->pv, DIRTY_PV, false, true); return;
-                case ProgramState::UTag::FastAnimXform: cache_mat(ps->fastanim_xform, DIRTY_FASTANIM_XFORM, false, false); return;
-                case ProgramState::UTag::ColourXform: cache_mat(ps->colour_xform, DIRTY_COLOUR_XFORM, false, ps->multi_mat_slots == 0); return;
-                default: break;
+                if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
+                memcpy(ps->ground_last_mw, value, 16 * sizeof(float));
+                ps->ground_mw_valid = true;
+                SyncProgramToGL();
+                real_glUniformMatrix4fv(location, count, transpose, value);
+                return;
+            }
+            if (location == ps->ground_mpvw_loc) {
+                if (ps->ground_mpvw_valid && memcmp(ps->ground_last_mpvw, value, 16 * sizeof(float)) == 0) {
+                    tl.stats.suppressed_gl_calls++;
+                    return;
+                }
+                if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
+                memcpy(ps->ground_last_mpvw, value, 16 * sizeof(float));
+                ps->ground_mpvw_valid = true;
+                SyncProgramToGL();
+                real_glUniformMatrix4fv(location, count, transpose, value);
+                return;
+            }
+        } else if (IsAnimKind(ps->kind)) {
+            ProgramState::UTag tag = ps->LookupLoc(location);
+            if (tag != ProgramState::UTag::None) {
+                auto cache_mat = [&](float* dst, uint32_t bit, bool invalidate_pv, bool bump_key) {
+                    if ((ps->init_mask & bit) == 0 || memcmp(dst, value, 16 * sizeof(float)) != 0) {
+                        memcpy(dst, value, 16 * sizeof(float));
+                        ps->init_mask |= bit;
+                        ps->dirty_mask |= bit;
+                        if (invalidate_pv) ps->pv_cache_valid = false;
+                        if (bump_key) ++ps->batch_key_version;
+                        if (bit == DIRTY_COLOUR_XFORM) ++ps->mat_version;
+                    }
+                    tl.stats.suppressed_gl_calls++;
+                };
+                switch (tag) {
+                    case ProgramState::UTag::MatrixP: cache_mat(ps->matrix_p, DIRTY_MATRIX_P, true, true); return;
+                    case ProgramState::UTag::MatrixV: cache_mat(ps->matrix_v, DIRTY_MATRIX_V, true, true); return;
+                    case ProgramState::UTag::MatrixW: cache_mat(ps->matrix_w, DIRTY_MATRIX_W, false, false); return;
+                    case ProgramState::UTag::PV: cache_mat(ps->pv, DIRTY_PV, false, true); return;
+                    case ProgramState::UTag::FastAnimXform: cache_mat(ps->fastanim_xform, DIRTY_FASTANIM_XFORM, false, false); return;
+                    case ProgramState::UTag::ColourXform: cache_mat(ps->colour_xform, DIRTY_COLOUR_XFORM, false, ps->multi_mat_slots == 0); return;
+                    default: break;
+                }
             }
         }
     }
+    if (tl.batch_active && tl.batch_is_ground) FlushBatch(FlushReason::StateChange);
     SyncProgramToGL();
     real_glUniformMatrix4fv(location, count, transpose, value);
 }

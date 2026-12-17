@@ -11,6 +11,10 @@ const char* GetCurrentModeName();
 
 // Fast direct GPU-transform anim draw entry point used by engine_opt_patch (bypasses PushParam/MatrixW transpose/PopParam/glDrawArrays).
 bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor, GLint first, GLsizei count);
+// Fast direct GPU Mega-VBO ground chunk draw entry point used by engine_opt_patch (bypasses PushParam/BindActiveVB/ShaderApply/PopParam/glDrawArrays).
+bool TryFastGroundGpuDraw(GLuint gl_prog, GLuint gl_vbo, GLint first, GLsizei count);
+bool IsGroundBatchActive(GLuint gl_prog);
+GLsizei GetLastGroundDrawCount();
 GLuint GetTrackedBoundVbo();
 GLuint GetTrackedBoundProgram();
 bool IsStandardAnimVao0State();

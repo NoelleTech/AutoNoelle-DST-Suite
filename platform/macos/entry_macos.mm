@@ -77,6 +77,8 @@ PFN_glCompressedTexImage3D real_glCompressedTexImage3D = nullptr;
 PFN_glCompressedTexSubImage3D real_glCompressedTexSubImage3D = nullptr;
 PFN_glVertexAttribDivisor real_glVertexAttribDivisor = nullptr;
 PFN_glMultiDrawArraysIndirectEXT real_glMultiDrawArraysIndirectEXT = nullptr;
+PFN_glMultiDrawArraysANGLE real_glMultiDrawArraysANGLE = nullptr;
+PFN_glMultiDrawArraysInstancedBaseInstanceANGLE real_glMultiDrawArraysInstancedBaseInstanceANGLE = nullptr;
 PFN_glCopyBufferSubData real_glCopyBufferSubData = nullptr;
 
 void EnsureContextFunctionsLoaded() {
@@ -201,6 +203,8 @@ void PlatformInit() {
     ResolveGLSym(real_glCompressedTexSubImage3D, "glCompressedTexSubImage3D", "glCompressedTexSubImage3DARB");
     ResolveGLSym(real_glVertexAttribDivisor, "glVertexAttribDivisor", "glVertexAttribDivisorARB");
     ResolveGLSym(real_glMultiDrawArraysIndirectEXT, "glMultiDrawArraysIndirect", "glMultiDrawArraysIndirectEXT");
+    ResolveGLSym(real_glMultiDrawArraysANGLE, "glMultiDrawArraysANGLE", "glMultiDrawArraysEXT");
+    ResolveGLSym(real_glMultiDrawArraysInstancedBaseInstanceANGLE, "glMultiDrawArraysInstancedBaseInstanceANGLE");
     ResolveGLSym(real_glCopyBufferSubData, "glCopyBufferSubData");
 
     InstallFlushBufferHook();

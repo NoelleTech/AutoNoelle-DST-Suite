@@ -466,9 +466,42 @@ static void CommentOutUniformSamplerArray(std::string& s, size_t limit_pos) {
     }
 }
 
+static bool HasUncommentedSamplerRef(const std::string& s) {
+    size_t line_start = 0;
+    while (line_start < s.size()) {
+        size_t nl = s.find('\n', line_start);
+        size_t line_end = (nl == std::string::npos) ? s.size() : nl;
+        size_t comment = s.find("//", line_start);
+        if (comment != std::string::npos && comment < line_end) {
+            line_end = comment;
+        }
+        size_t pos = s.find("SAMPLER[", line_start);
+        if (pos != std::string::npos && pos < line_end) {
+            return true;
+        }
+        if (nl == std::string::npos) break;
+        line_start = nl + 1;
+    }
+    return false;
+}
+
+static bool HasGlExtensionToken(const char* exts, const char* tok) {
+    if (!exts || !tok) return false;
+    const size_t tlen = std::strlen(tok);
+    const char* p = exts;
+    while ((p = std::strstr(p, tok)) != nullptr) {
+        const bool left_ok = (p == exts || p[-1] == ' ');
+        const bool right_ok = (p[tlen] == '\0' || p[tlen] == ' ');
+        if (left_ok && right_ok) return true;
+        p += tlen;
+    }
+    return false;
+}
+
 struct BatchTexCaps {
     bool detected = false;
     bool is_es3 = false;
+    bool has_gpu_xform_ext = false;
     int hw_tex_units = 16;
     int dedicated_slots = 10;
     int max_tex_slots = 14;
@@ -480,6 +513,7 @@ struct BatchTexCaps {
     void ResetWithoutGL() {
         detected = false;
         is_es3 = false;
+        has_gpu_xform_ext = false;
         hw_tex_units = 16;
         dedicated_slots = 10;
         max_tex_slots = 14;
@@ -533,11 +567,19 @@ static void EnsureTexCapsDetected(int /*cur_active_unit*/) {
     }
     g_tex_caps.dedicated_slots = std::min(ded, cnt);
     g_tex_caps.max_tex_slots = cnt;
+    const char* ext_all = real_glGetString ? reinterpret_cast<const char*>(real_glGetString(GL_EXTENSIONS)) : nullptr;
+    const bool has_mdi = HasGlExtensionToken(ext_all, "GL_EXT_multi_draw_indirect");
+    const bool has_bi = HasGlExtensionToken(ext_all, "GL_EXT_base_instance") ||
+                        HasGlExtensionToken(ext_all, "GL_ANGLE_base_vertex_base_instance");
+    g_tex_caps.has_gpu_xform_ext = (g_tex_caps.is_es3 && has_mdi && has_bi &&
+                                    real_glMultiDrawArraysIndirectEXT != nullptr &&
+                                    real_glVertexAttribDivisor != nullptr &&
+                                    real_glCopyBufferSubData != nullptr);
     g_tex_caps.detected = true;
 
-    LogMsg("[DSTBatch] Detected texture caps: GL_MAX_TEXTURE_IMAGE_UNITS=%d, max_batch_tex=%d (dedicated=%d, es3=%d)",
+    LogMsg("[DSTBatch] Detected texture caps: GL_MAX_TEXTURE_IMAGE_UNITS=%d, max_batch_tex=%d (dedicated=%d, es3=%d, gpu_ext=%d)",
            g_tex_caps.hw_tex_units, g_tex_caps.max_tex_slots, g_tex_caps.dedicated_slots,
-           g_tex_caps.is_es3 ? 1 : 0);
+           g_tex_caps.is_es3 ? 1 : 0, g_tex_caps.has_gpu_xform_ext ? 1 : 0);
 }
 
 static void AppendSampleTexBinaryTree(std::string& out, int lo, int hi, int indent) {
@@ -677,31 +719,47 @@ static bool RewriteFragmentShaderForBatchES3(const std::string& raw_orig_fs, int
     std::string main_hdr_and_pre_if = orig_fs.substr(main_pos, if_pos - main_pos);
     std::string post_if = orig_fs.substr(endif_pos);
 
-    size_t first_sampler = pre_main.find("uniform sampler2D SAMPLER[");
-    CommentOutUniformSamplerArray(pre_main, pre_main.size());
-    if (has_sampler3 || has_sampler4) {
-        std::string top_samplers;
-        if (has_sampler3) top_samplers += "uniform sampler2D BATCH_LIGHTMAP_TEX;\n";
-        if (has_sampler4) top_samplers += "uniform sampler2D BATCH_OCEAN_TEX;\n";
-        size_t ins_pos = (first_sampler != std::string::npos) ? first_sampler : 0;
-        if (first_sampler != std::string::npos) {
-            size_t endif_after = pre_main.find("#endif", first_sampler);
-            if (endif_after != std::string::npos) {
-                size_t nl = pre_main.find('\n', endif_after);
-                ins_pos = (nl != std::string::npos) ? (nl + 1) : pre_main.size();
-            }
-        }
-        pre_main.insert(ins_pos, top_samplers);
-    }
+    std::string cand_pre = pre_main;
+    std::string cand_mid = main_hdr_and_pre_if;
+    std::string cand_post = post_if;
+    size_t first_sampler = cand_pre.find("uniform sampler2D SAMPLER[");
+    CommentOutUniformSamplerArray(cand_pre, cand_pre.size());
     if (has_sampler3) {
-        ReplaceAllExact(pre_main, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
-        ReplaceAllExact(main_hdr_and_pre_if, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
-        ReplaceAllExact(post_if, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
+        ReplaceAllExact(cand_pre, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
+        ReplaceAllExact(cand_mid, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
+        ReplaceAllExact(cand_post, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
     }
     if (has_sampler4) {
-        ReplaceAllExact(pre_main, "SAMPLER[4]", "BATCH_OCEAN_TEX");
-        ReplaceAllExact(main_hdr_and_pre_if, "SAMPLER[4]", "BATCH_OCEAN_TEX");
-        ReplaceAllExact(post_if, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+        ReplaceAllExact(cand_pre, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+        ReplaceAllExact(cand_mid, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+        ReplaceAllExact(cand_post, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+    }
+    const bool residual_sampler =
+        HasUncommentedSamplerRef(cand_pre) ||
+        HasUncommentedSamplerRef(cand_mid) ||
+        HasUncommentedSamplerRef(cand_post);
+    if (!residual_sampler) {
+        if (has_sampler3 || has_sampler4) {
+            std::string top_samplers;
+            if (has_sampler3) top_samplers += "uniform sampler2D BATCH_LIGHTMAP_TEX;\n";
+            if (has_sampler4) top_samplers += "uniform sampler2D BATCH_OCEAN_TEX;\n";
+            size_t ins_pos = (first_sampler != std::string::npos) ? first_sampler : 0;
+            if (first_sampler != std::string::npos) {
+                size_t endif_after = cand_pre.find("#endif", first_sampler);
+                if (endif_after != std::string::npos) {
+                    size_t nl = cand_pre.find('\n', endif_after);
+                    ins_pos = (nl != std::string::npos) ? (nl + 1) : cand_pre.size();
+                }
+            }
+            cand_pre.insert(ins_pos, top_samplers);
+        }
+        pre_main = std::move(cand_pre);
+        main_hdr_and_pre_if = std::move(cand_mid);
+        post_if = std::move(cand_post);
+    } else if (num_tex_slots > g_tex_caps.dedicated_slots) {
+        // Shader still references SAMPLER[k] beyond lightmap/ocean; cannot comment out SAMPLER[]
+        // without causing undeclared-identifier errors, and cannot borrow units 0..5.
+        return false;
     }
 
     const char* es3_hdr =
@@ -756,7 +814,7 @@ static bool RewriteFragmentShaderForBatchES3(const std::string& raw_orig_fs, int
             "\n"
             "    int _dst_mi = PS_SMI.y;\n"
             "    if (_dst_mi >= 128) {\n"
-            "        vec4 _dst_bc = DstBatchSampleTex( PS_TEXCOORD.xy, PS_SMI.x, PS_SMI.z );\n"
+            "        vec4 _dst_bc = DstBatchSampleTex( PS_TEXCOORD.xy, PS_SMI.x );\n"
             "        _dst_FragColor = vec4(0.0, 0.0, 0.0, _dst_bc.a);\n"
             "        return;\n"
             "    }\n"
@@ -812,32 +870,43 @@ static bool RewriteFragmentShaderForBatch(const std::string& orig_fs, int num_te
     std::string post_if = orig_fs.substr(endif_pos);
 
     if (num_tex_slots > 10) {
-        size_t first_sampler = pre_main.find("uniform sampler2D SAMPLER[");
-        CommentOutUniformSamplerArray(pre_main, pre_main.size());
+        std::string cand_pre = pre_main;
+        std::string cand_mid = main_hdr_and_pre_if;
+        std::string cand_post = post_if;
+        size_t first_sampler = cand_pre.find("uniform sampler2D SAMPLER[");
+        CommentOutUniformSamplerArray(cand_pre, cand_pre.size());
+        if (has_sampler3) {
+            ReplaceAllExact(cand_pre, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
+            ReplaceAllExact(cand_mid, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
+            ReplaceAllExact(cand_post, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
+        }
+        if (has_sampler4) {
+            ReplaceAllExact(cand_pre, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+            ReplaceAllExact(cand_mid, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+            ReplaceAllExact(cand_post, "SAMPLER[4]", "BATCH_OCEAN_TEX");
+        }
+        if (HasUncommentedSamplerRef(cand_pre) ||
+            HasUncommentedSamplerRef(cand_mid) ||
+            HasUncommentedSamplerRef(cand_post)) {
+            return false;
+        }
         if (has_sampler3 || has_sampler4) {
             std::string top_samplers;
             if (has_sampler3) top_samplers += "uniform sampler2D BATCH_LIGHTMAP_TEX;\n";
             if (has_sampler4) top_samplers += "uniform sampler2D BATCH_OCEAN_TEX;\n";
             size_t ins_pos = (first_sampler != std::string::npos) ? first_sampler : 0;
             if (first_sampler != std::string::npos) {
-                size_t endif_after = pre_main.find("#endif", first_sampler);
+                size_t endif_after = cand_pre.find("#endif", first_sampler);
                 if (endif_after != std::string::npos) {
-                    size_t nl = pre_main.find('\n', endif_after);
-                    ins_pos = (nl != std::string::npos) ? (nl + 1) : pre_main.size();
+                    size_t nl = cand_pre.find('\n', endif_after);
+                    ins_pos = (nl != std::string::npos) ? (nl + 1) : cand_pre.size();
                 }
             }
-            pre_main.insert(ins_pos, top_samplers);
+            cand_pre.insert(ins_pos, top_samplers);
         }
-        if (has_sampler3) {
-            ReplaceAllExact(pre_main, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
-            ReplaceAllExact(main_hdr_and_pre_if, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
-            ReplaceAllExact(post_if, "SAMPLER[3]", "BATCH_LIGHTMAP_TEX");
-        }
-        if (has_sampler4) {
-            ReplaceAllExact(pre_main, "SAMPLER[4]", "BATCH_OCEAN_TEX");
-            ReplaceAllExact(main_hdr_and_pre_if, "SAMPLER[4]", "BATCH_OCEAN_TEX");
-            ReplaceAllExact(post_if, "SAMPLER[4]", "BATCH_OCEAN_TEX");
-        }
+        pre_main = std::move(cand_pre);
+        main_hdr_and_pre_if = std::move(cand_mid);
+        post_if = std::move(cand_post);
     }
 
     out_fs.clear();
@@ -1130,6 +1199,7 @@ static GLuint CompileBatchProgram(ShaderKind kind, const std::string& orig_vs, c
     if (g_tex_caps.is_es3) {
         push_tex_tier(top_tex, true);
         if (top_tex > 14) push_tex_tier(14, true);
+        if (top_tex > 10) push_tex_tier(10, true);
     }
     if (top_tex > 14) push_tex_tier(top_tex, false);
     if (top_tex >= 14) push_tex_tier(14, false);
@@ -1146,7 +1216,7 @@ static GLuint CompileBatchProgram(ShaderKind kind, const std::string& orig_vs, c
             if (prog != 0) {
                 if (out_multi_tex_slots) *out_multi_tex_slots = c.tex_slots;
                 if (out_multi_mat_slots) *out_multi_mat_slots = c.mat_slots;
-                if (out_gpu_prog && c.es3 &&
+                if (out_gpu_prog && c.es3 && g_tex_caps.has_gpu_xform_ext &&
                     (kind == ShaderKind::Anim || kind == ShaderKind::AnimBloom)) {
                     *out_gpu_prog = try_compile_gpu_xform(batch_fs);
                 }
@@ -4655,6 +4725,10 @@ bool TryFastGroundGpuDraw(GLuint gl_prog, GLuint gl_vbo, GLint first, GLsizei co
     return true;
 }
 
+bool IsFastAnimGpuPathEligible() {
+    return g_batch_enabled.load(std::memory_order_relaxed) && tl.gpu_xform_ready;
+}
+
 bool TryFastAnimGpuDraw(GLuint gl_prog, GLuint gl_vbo, const float* mw_rowmajor, GLint first, GLsizei count) {
     if (count <= 0 || first < 0 || !mw_rowmajor || gl_prog == 0 || gl_vbo == 0) return false;
     if (tl.bound_vao != 0) return false;
@@ -5676,13 +5750,22 @@ void DST_GL_APIENTRY Hook_glBindBuffer(GLenum target, GLuint buffer) {
     dst::host::EnsureInitFast();
     if (target == GL_ARRAY_BUFFER) {
         if (tl.vbo_synced && tl.bound_vbo == buffer) {
-            tl.stats.suppressed_gl_calls++;
+            if (!g_batch_enabled.load(std::memory_order_relaxed) && !tl.batch_active && !tl.gl_batch_vao_bound) {
+                EnsureGameArrayBufferOnGL();
+            } else {
+                tl.stats.suppressed_gl_calls++;
+            }
             return;
         }
-        // Always defer GL_ARRAY_BUFFER binding until EnsureGameArrayBufferOnGL() or SyncGameVAOAttribsToGL().
-        // Batched anim draws read from ShadowBuffer on CPU and bind batch_vbo in FlushBatch.
         tl.bound_vbo = buffer;
         tl.vbo_synced = true;
+        if (!g_batch_enabled.load(std::memory_order_relaxed) && !tl.batch_active && !tl.gl_batch_vao_bound) {
+            real_glBindBuffer(GL_ARRAY_BUFFER, buffer);
+            tl.gl_array_buffer = buffer;
+            tl.gl_vbo_known = true;
+            return;
+        }
+        // Defer GL_ARRAY_BUFFER binding while batching is active until EnsureGameArrayBufferOnGL() or SyncGameVAOAttribsToGL().
         tl.stats.suppressed_gl_calls++;
         return;
     } else if (target == GL_ELEMENT_ARRAY_BUFFER) {
@@ -5860,10 +5943,11 @@ void DST_GL_APIENTRY Hook_glBindVertexArray(GLuint array) {
 
 void DST_GL_APIENTRY Hook_glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const GLvoid* pointer) {
     dst::host::EnsureInitFast();
+    const bool batch_on = g_batch_enabled.load(std::memory_order_relaxed);
     if (index < 16) {
         VAOState& vao = CurrentVAO();
         AttribDesc& a = vao.attribs[index];
-        if (a.ptr_synced && a.size == size && a.type == type &&
+        if (batch_on && a.ptr_synced && a.vbo != 0 && a.size == size && a.type == type &&
             a.normalized == normalized && a.stride == stride &&
             a.ptr == pointer && a.vbo == tl.bound_vbo) {
             tl.stats.suppressed_gl_calls++;
@@ -5879,7 +5963,7 @@ void DST_GL_APIENTRY Hook_glVertexAttribPointer(GLuint index, GLint size, GLenum
 
         const bool defer_attrib =
             tl.batch_active || tl.gl_batch_vao_bound ||
-            (tl.bound_ps && tl.bound_ps->kind != ShaderKind::Unknown);
+            (batch_on && tl.bound_ps && tl.bound_ps->kind != ShaderKind::Unknown);
         if (defer_attrib) {
             vao.dirty_ptr_mask |= static_cast<uint16_t>(1u << index);
             tl.stats.suppressed_gl_calls++;
@@ -5893,10 +5977,11 @@ void DST_GL_APIENTRY Hook_glVertexAttribPointer(GLuint index, GLint size, GLenum
 
 void DST_GL_APIENTRY Hook_glEnableVertexAttribArray(GLuint index) {
     dst::host::EnsureInitFast();
+    const bool batch_on = g_batch_enabled.load(std::memory_order_relaxed);
     if (index < 16) {
         VAOState& vao = CurrentVAO();
         AttribDesc& a = vao.attribs[index];
-        if (a.enabled_known && a.enabled) {
+        if (batch_on && a.enabled_known && a.enabled) {
             tl.stats.suppressed_gl_calls++;
             return;
         }
@@ -5905,7 +5990,7 @@ void DST_GL_APIENTRY Hook_glEnableVertexAttribArray(GLuint index) {
 
         const bool defer_attrib =
             tl.batch_active || tl.gl_batch_vao_bound ||
-            (tl.bound_ps && tl.bound_ps->kind != ShaderKind::Unknown);
+            (batch_on && tl.bound_ps && tl.bound_ps->kind != ShaderKind::Unknown);
         if (defer_attrib) {
             vao.dirty_en_mask |= static_cast<uint16_t>(1u << index);
             tl.stats.suppressed_gl_calls++;
@@ -5919,10 +6004,11 @@ void DST_GL_APIENTRY Hook_glEnableVertexAttribArray(GLuint index) {
 
 void DST_GL_APIENTRY Hook_glDisableVertexAttribArray(GLuint index) {
     dst::host::EnsureInitFast();
+    const bool batch_on = g_batch_enabled.load(std::memory_order_relaxed);
     if (index < 16) {
         VAOState& vao = CurrentVAO();
         AttribDesc& a = vao.attribs[index];
-        if (a.enabled_known && !a.enabled) {
+        if (batch_on && a.enabled_known && !a.enabled) {
             tl.stats.suppressed_gl_calls++;
             return;
         }
@@ -5931,7 +6017,7 @@ void DST_GL_APIENTRY Hook_glDisableVertexAttribArray(GLuint index) {
 
         const bool defer_attrib =
             tl.batch_active || tl.gl_batch_vao_bound ||
-            (tl.bound_ps && tl.bound_ps->kind != ShaderKind::Unknown);
+            (batch_on && tl.bound_ps && tl.bound_ps->kind != ShaderKind::Unknown);
         if (defer_attrib) {
             vao.dirty_en_mask |= static_cast<uint16_t>(1u << index);
             tl.stats.suppressed_gl_calls++;

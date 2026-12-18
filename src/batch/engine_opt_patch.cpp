@@ -534,7 +534,8 @@ void Hook_ShaderApply(void* prog_v, void* ut_v, void* gl_state_v) {
 
 void FastAnimDrawPrimitives(void* dev_v, const float* mw_rowmajor, int first, int count, int prim_type) {
     auto* const dev = reinterpret_cast<uint8_t*>(dev_v);
-    if (prim_type == 6 && count > 0 && mw_rowmajor != nullptr &&
+    if (dst::batch::IsFastAnimGpuPathEligible() &&
+        prim_type == 6 && count > 0 && mw_rowmajor != nullptr &&
         *reinterpret_cast<const int32_t*>(dev + 0x20) == -1) {
         const uint32_t vb_handle = *reinterpret_cast<const uint32_t*>(dev + 0x14);
         const uint32_t prog_handle = *reinterpret_cast<const uint32_t*>(dev + 0x2C);

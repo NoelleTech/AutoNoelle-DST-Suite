@@ -43,21 +43,21 @@ end
 local IS_ZH = IsChineseLocale()
 
 local TEXT = IS_ZH and {
-    BATCH_LABEL = "原生渲染合批",
+    BATCH_LABEL = "野生渲染加速",
     ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "开启",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "关闭",
-    BATCH_TIP_BASE = "启用原生 V3 渲染合批（动态多纹理槽 + 16 材质 + GPU Mega-VBO + 地面合批），点击应用后约 1 秒生效，无需重启游戏。",
+    BATCH_TIP_BASE = "启用「野生渲染加速」原生 V3 渲染合批（动态多纹理槽 + 16 材质 + GPU Mega-VBO + 地面合批），点击应用后约 1 秒生效，无需重启游戏。",
     STATUS_PREFIX = "\n当前状态：",
-    HOST_NOT_DETECTED = "未检测到原生合批插件（plugin_dst_batch.dll 尚未被 LuaJIT2 注入加载）。",
+    HOST_NOT_DETECTED = "未检测到原生加速模块（请确认已安装最新版 DontStarveLuaJit2 并重启游戏）。",
     BATCH_ACTIVE_ON = "已启用（V3 原生渲染合批）",
     BATCH_ACTIVE_OFF = "已关闭（原生合批旁路）",
 } or {
-    BATCH_LABEL = "Native GL Batch",
+    BATCH_LABEL = "WildRender Batch",
     ON = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.ENABLED) or "Enabled",
     OFF = (STRINGS and STRINGS.UI and STRINGS.UI.OPTIONS and STRINGS.UI.OPTIONS.DISABLED) or "Disabled",
-    BATCH_TIP_BASE = "Toggle native V3 render batching (dynamic multi-texture + 16-mat + GPU Mega-VBO + ground batching). Applies in ~1s without restarting.",
+    BATCH_TIP_BASE = "Toggle WildRender native V3 render batching (dynamic multi-texture + 16-mat + GPU Mega-VBO + ground batching). Applies in ~1s without restarting.",
     STATUS_PREFIX = "\nStatus: ",
-    HOST_NOT_DETECTED = "Native batch plugin not detected (plugin_dst_batch.dll not injected by LuaJIT2 yet).",
+    HOST_NOT_DETECTED = "Native booster not detected (ensure updated DontStarveLuaJit2 is installed and restart the game).",
     BATCH_ACTIVE_ON = "Active (V3 native render batching)",
     BATCH_ACTIVE_OFF = "Disabled (bypassed)",
 }
